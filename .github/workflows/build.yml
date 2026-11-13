@@ -1,0 +1,46 @@
+name: build
+
+# Каждая отправка кода собирается и проверяется.
+# Метка вида v2.1.0 дополнительно собирает архив и создаёт выпуск:
+# именно такой архив (Island-x64.zip в последнем выпуске) ищет самообновление острова.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Сборка
+        run: dotnet build src/Island.App/Island.App.csproj -c Release --nologo
+
+      # Группы core и store не требуют ни сети, ни экрана.
+      - name: Самопроверка
+        run: dotnet run --project tools/Island.SelfTest -c Release -- core store
+
+      - name: Архив выпуска
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart('v')
+          dotnet publish src/Island.App/Island.App.csproj -c Release -r win-x64 --self-contained false -p:Version=$version -o publish --nologo
+          Compress-Archive -Path publish/* -DestinationPath Island-x64.zip
+
+      - name: Выпуск
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Island-x64.zip
+          generate_release_notes: true

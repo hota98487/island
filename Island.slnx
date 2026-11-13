@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Island.App/Island.App.csproj" />
+    <Project Path="src/Island.Core/Island.Core.csproj" />
+    <Project Path="src/Island.Platform/Island.Platform.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,24 @@
+# Сборка
+bin/
+obj/
+publish/
+Output/
+TestResults/
+*.msix
+
+# Среда разработки
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+
+# Локальные копии и рабочие файлы — в репозиторий не идут
+backup/
+.claude/
+*.log
+
+# Закрытый ключ лицензий — только у разработчика. Никогда не выкладывать.
+tools/license/private.key
+*.pfx
+*.snk
