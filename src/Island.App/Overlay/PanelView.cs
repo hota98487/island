@@ -8,6 +8,7 @@ using Island.App.Controls;
 using Island.App.Host;
 using Island.App.Pages;
 using Island.Core.Motion;
+using Island.Platform.Shell;
 using Island.Platform.Status;
 using Island.Platform.Weather;
 
@@ -81,6 +82,9 @@ internal sealed class PanelView : Grid
     private readonly TextBlock _activeExtraText = Ui.Label("", 12.5);
     private readonly Button _moreTab;
     private readonly Button _recordChip;
+    private readonly Button _privacyChip;
+    private readonly TextBlock _privacyIcon = Ui.Icon(Icons.Microphone, 12, Ui.Orange);
+    private readonly TextBlock _privacyText = Ui.Label("", 12, Ui.Orange, FontWeights.Medium);
     private readonly TextBlock _recordTime = Ui.Label("", 12.5, weight: FontWeights.SemiBold);
     private readonly TextBlock _status = Ui.Label("", 12, Ui.Faint);
     private readonly Button _weatherChip;
@@ -148,6 +152,13 @@ internal sealed class PanelView : Grid
         _recordChip = new Button { Style = Ui.Style("IslandChipButton"), Content = recordContent, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 8, 0), ToolTip = "Остановить запись экрана" };
         _recordChip.Click += (_, _) => _actions.Run("record");
 
+        var privacyContent = new StackPanel { Orientation = Orientation.Horizontal };
+        privacyContent.Children.Add(_privacyIcon.Margin(0, 0, 6, 0));
+        _privacyText.MaxWidth = 150;
+        privacyContent.Children.Add(_privacyText);
+        _privacyChip = new Button { Style = Ui.Style("IslandChipButton"), Tag = "flat", Content = privacyContent, Padding = new Thickness(8, 5, 9, 5), Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 6, 0) };
+        _privacyChip.Click += (_, _) => IslandActions.OpenExternal(_services.Privacy.MicrophoneInUse ? "ms-settings:privacy-microphone" : "ms-settings:privacy-webcam");
+
         var weatherContent = new StackPanel { Orientation = Orientation.Horizontal };
         weatherContent.Children.Add(_weatherIcon);
         weatherContent.Children.Add(_temperature.Margin(5, 0, 0, 0));
@@ -176,8 +187,8 @@ internal sealed class PanelView : Grid
         var tabsCapsule = new Border
         {
             Child = tabsRow,
-            Background = new SolidColorBrush(Color.FromArgb(0x12, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x16, 255, 255, 255)),
+            Background = Ui.Overlay,
+            BorderBrush = Ui.OverlayStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(3, 2, 3, 2),
@@ -186,6 +197,7 @@ internal sealed class PanelView : Grid
         header.Children.Add(tabsCapsule.At(0, 1));
 
         var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        right.Children.Add(_privacyChip);
         right.Children.Add(_recordChip);
         right.Children.Add(_trial.Margin(0, 0, 10, 0));
         right.Children.Add(_status.Margin(0, 0, 6, 0));
@@ -201,8 +213,8 @@ internal sealed class PanelView : Grid
         var dockPlate = new Border
         {
             Child = _strip,
-            Background = new SolidColorBrush(Color.FromArgb(0x10, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x16, 255, 255, 255)),
+            Background = Ui.Overlay,
+            BorderBrush = Ui.OverlayStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(15),
             Padding = new Thickness(6, 3, 6, 3),
@@ -218,7 +230,7 @@ internal sealed class PanelView : Grid
         toastRow.Children.Add(_toastText);
         _toastText.MaxWidth = 520;
         _toast.Child = toastRow;
-        _toast.Background = new SolidColorBrush(Color.FromRgb(0x3A, 0x3A, 0x3C));
+        _toast.Background = Ui.ToastBack;
         _toast.BorderBrush = Ui.Stroke;
         _toast.BorderThickness = new Thickness(1);
         _toast.CornerRadius = new CornerRadius(13);
@@ -242,7 +254,7 @@ internal sealed class PanelView : Grid
         _dropHint = new Border
         {
             Child = dropText,
-            Background = new SolidColorBrush(Color.FromArgb(0xEE, 0x1C, 0x1C, 0x1E)),
+            Background = Ui.Shade,
             BorderBrush = Ui.Accent,
             BorderThickness = new Thickness(2),
             CornerRadius = new CornerRadius(26),
@@ -253,8 +265,8 @@ internal sealed class PanelView : Grid
         Children.Add(_dropHint.At(0, 0, 2));
 
         // ── Меню ──
-        _menu.Background = new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E));
-        _menu.BorderBrush = new SolidColorBrush(Color.FromArgb(0x34, 255, 255, 255));
+        _menu.Background = Ui.Surface;
+        _menu.BorderBrush = Ui.SurfaceStroke;
         _menu.BorderThickness = new Thickness(1);
         _menu.CornerRadius = new CornerRadius(14);
         _menu.Padding = new Thickness(5);
@@ -457,6 +469,10 @@ internal sealed class PanelView : Grid
             "translate" => new TranslatePage(this),
             "widgets" => new WidgetsPage(this),
             "phone" => new PhonePage(this),
+            "mixer" => new MixerPage(this),
+            "snippets" => new SnippetsPage(this),
+            "pomodoro" => new PomodoroPage(this),
+            "recent" => new RecentPage(this),
             _ => null
         };
         if (page is not null)
@@ -480,15 +496,19 @@ internal sealed class PanelView : Grid
     {
         ["clipboard"] = (Icons.Clipboard, "Буфер"),
         ["shelf"] = (Icons.Shelf, "Полка"),
+        ["snippets"] = (Icons.Snippet, "Шаблоны"),
         ["notes"] = (Icons.Note, "Заметки"),
         ["timers"] = (Icons.Timer, "Таймеры"),
+        ["pomodoro"] = (Icons.Focus, "Помодоро"),
         ["calendar"] = (Icons.Calendar, "Календарь"),
         ["weather"] = (Icons.Sun, "Погода"),
         ["control"] = (Icons.Control, "Центр"),
         ["widgets"] = (Icons.Widgets, "Виджеты"),
         ["shots"] = (Icons.Gallery, "Снимки"),
+        ["recent"] = (Icons.History, "Недавние"),
         ["translate"] = (Icons.Translate, "Перевод"),
         ["phone"] = (Icons.Phone, "Телефон"),
+        ["mixer"] = (Icons.Mixer, "Микшер"),
         ["heroes"] = (Icons.Emoji, "Герои"),
         ["qr"] = (Icons.Qr, "QR"),
         ["settings"] = (Icons.Settings, "Настройки")
@@ -504,15 +524,19 @@ internal sealed class PanelView : Grid
             new("Чат (Gemini · DeepSeek)", () => Navigate("chat"), Icons.Sparkle, _page?.Id == "chat"),
             new("Буфер обмена", () => Navigate("clipboard"), Icons.Clipboard, _page?.Id == "clipboard"),
             new("Полка для файлов", () => Navigate("shelf"), Icons.Shelf, _page?.Id == "shelf"),
+            new("Шаблоны текста", () => Navigate("snippets"), Icons.Snippet, _page?.Id == "snippets"),
             new("", null),
             new("Заметки", () => Navigate("notes"), Icons.Note, _page?.Id == "notes"),
             new("Таймеры и напоминания", () => Navigate("timers"), Icons.Timer, _page?.Id == "timers"),
+            new("Помодоро", () => Navigate("pomodoro"), Icons.Focus, _page?.Id == "pomodoro"),
             new("Календарь", () => Navigate("calendar"), Icons.Calendar, _page?.Id == "calendar"),
             new("Центр управления", () => Navigate("control"), Icons.Control, _page?.Id == "control"),
+            new("Громкость приложений", () => Navigate("mixer"), Icons.Mixer, _page?.Id == "mixer"),
             new("Виджеты", () => Navigate("widgets"), Icons.Widgets, _page?.Id == "widgets"),
             new("Погода", () => Navigate("weather"), Icons.Sun, _page?.Id == "weather"),
             new("Переводчик", () => Navigate("translate"), Icons.Translate, _page?.Id == "translate", "Ctrl+Alt+T"),
             new("История снимков", () => Navigate("shots"), Icons.Gallery, _page?.Id == "shots"),
+            new("Недавние файлы", () => Navigate("recent"), Icons.History, _page?.Id == "recent"),
             new("Телефон", () => Navigate("phone"), Icons.Phone, _page?.Id == "phone"),
             new("QR-код", () => Navigate("qr"), Icons.Qr, _page?.Id == "qr"),
             new("Персонажи", () => Navigate("heroes"), Icons.Emoji, _page?.Id == "heroes"),
@@ -522,6 +546,8 @@ internal sealed class PanelView : Grid
         };
         ShowMenu(_moreTab, entries, 255);
     }
+
+    private static readonly Dictionary<string, ImageSource?> AppIcons = new(StringComparer.OrdinalIgnoreCase);
 
     private void BuildStrip()
     {
@@ -545,6 +571,54 @@ internal sealed class PanelView : Grid
             button.Margin = new Thickness(3, 0, 3, 0);
             _strip.Children.Add(button);
         }
+
+        // Закреплённые программы — справа от разделов, отделены тонкой чертой.
+        var apps = _services.Settings.Current.PinnedApps;
+        if (apps.Count == 0)
+            return;
+
+        if (_strip.Children.Count > 0)
+            _strip.Children.Add(new Border { Width = 1, Height = 18, Background = Ui.Stroke, Margin = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+
+        foreach (var app in apps.ToList())
+        {
+            var entry = new AppEntry(app.Name, app.ShellId, app.InAppsFolder);
+            Button? button = null;
+            button = Ui.IconButton(Icons.App, () => LaunchPinned(entry), app.Name, 32, 15);
+            button.Margin = new Thickness(3, 0, 3, 0);
+            button.MouseRightButtonUp += (_, args) =>
+            {
+                args.Handled = true;
+                ShowMenu(button, [
+                    new MenuEntry(app.Name, null, Icons.App),
+                    new MenuEntry("Убрать из полоски", () => _actions.TogglePinnedApp(entry), Icons.Close),
+                    new MenuEntry("Настроить полоску…", () => _actions.OpenSettings("home"), Icons.Settings)
+                ], 230);
+            };
+            _ = LoadAppIconAsync(entry.ParsingName, button);
+            _strip.Children.Add(button);
+        }
+    }
+
+    private void LaunchPinned(AppEntry entry)
+    {
+        AppCatalog.Launch(entry);
+        _window.PulseEdge(0.5, 70);
+        if (!_window.IsPinned)
+            _window.Collapse();
+    }
+
+    private static async Task LoadAppIconAsync(string parsingName, Button button)
+    {
+        if (!AppIcons.TryGetValue(parsingName, out var source))
+        {
+            var image = await Task.Run(() => ShellThumbnail.Get(parsingName, 40, iconOnly: true));
+            source = image is null ? null : Ui.Bitmap(image);
+            AppIcons[parsingName] = source;
+        }
+
+        if (source is not null)
+            button.Content = new Image { Source = source, Width = 20, Height = 20 };
     }
 
     // ── Шапка ────────────────────────────────────────────────────────────────
@@ -575,6 +649,26 @@ internal sealed class PanelView : Grid
         {
             _weatherIcon.Set(WeatherReport.Icon(report.Code), report.IsDay);
             _temperature.Text = WeatherReport.Sign(report.Temperature) + "°";
+        }
+
+        // Кто сейчас слушает микрофон или смотрит в камеру.
+        var privacy = _services.Privacy;
+        if (privacy.MicrophoneInUse || privacy.CameraInUse)
+        {
+            var names = privacy.MicrophoneApps.Concat(privacy.CameraApps).Distinct().ToList();
+            _privacyIcon.Text = privacy.MicrophoneInUse ? Icons.Microphone : Icons.Camera;
+            _privacyIcon.Foreground = privacy.CameraInUse ? Ui.Green : Ui.Orange;
+            _privacyText.Foreground = _privacyIcon.Foreground;
+            _privacyText.Text = names.Count == 0 ? (privacy.MicrophoneInUse ? "Микрофон" : "Камера") : names.Count <= 2 ? string.Join(", ", names) : $"{names[0]} и ещё {names.Count - 1}";
+            _privacyChip.ToolTip = (privacy.MicrophoneInUse ? "Микрофон: " + (privacy.MicrophoneApps.Count > 0 ? string.Join(", ", privacy.MicrophoneApps) : "используется") : "")
+                                   + (privacy.MicrophoneInUse && privacy.CameraInUse ? Environment.NewLine : "")
+                                   + (privacy.CameraInUse ? "Камера: " + (privacy.CameraApps.Count > 0 ? string.Join(", ", privacy.CameraApps) : "используется") : "")
+                                   + Environment.NewLine + "Нажмите — параметры конфиденциальности Windows";
+            _privacyChip.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _privacyChip.Visibility = Visibility.Collapsed;
         }
 
         var recording = _services.Recorder.IsRecording;

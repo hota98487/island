@@ -182,7 +182,7 @@ public sealed class LyricsView : Grid
 /// </summary>
 public sealed class ScrubBar : FrameworkElement
 {
-    private static readonly Brush Track = new SolidColorBrush(Color.FromArgb(0x38, 255, 255, 255));
+    private static Brush Track => Ui.Track;
 
     private double _value;
     private double _drag = -1;

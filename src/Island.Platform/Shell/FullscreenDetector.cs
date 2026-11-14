@@ -79,3 +79,67 @@ public static class FullscreenDetector
     [DllImport("shell32.dll")]
     private static extern int SHQueryUserNotificationState(out int state);
 }
+
+/// <summary>Имя процесса активного окна — чтобы прятать остров, пока открыта выбранная программа.</summary>
+public static class ForegroundApp
+{
+    private static IntPtr _window;
+    private static string _name = "";
+
+    /// <summary>Имя процесса без «.exe» либо пустая строка (рабочий стол, сам остров, нет окна).</summary>
+    public static string ProcessName(IntPtr ourWindow)
+    {
+        var hwnd = NativeMethods.GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || hwnd == ourWindow)
+            return "";
+        if (hwnd == _window)
+            return _name;
+
+        var name = "";
+        GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid != 0 && pid != (uint)Environment.ProcessId)
+        {
+            try
+            {
+                using var process = System.Diagnostics.Process.GetProcessById((int)pid);
+                name = process.ProcessName;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+            }
+        }
+
+        _window = hwnd;
+        _name = name;
+        return name;
+    }
+
+    /// <summary>Запущенные программы с окнами — для выбора в настройках.</summary>
+    public static IReadOnlyList<(string Process, string Title)> WithWindows()
+    {
+        var list = new List<(string, string)>();
+        foreach (var process in System.Diagnostics.Process.GetProcesses())
+        {
+            using (process)
+            {
+                try
+                {
+                    if (process.MainWindowHandle != IntPtr.Zero && process.MainWindowTitle.Length > 0 && process.Id != Environment.ProcessId)
+                        list.Add((process.ProcessName, process.MainWindowTitle));
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                }
+            }
+        }
+
+        return list
+            .GroupBy(item => item.Item1, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .OrderBy(item => item.Item1, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+}

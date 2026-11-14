@@ -108,6 +108,22 @@ public sealed class IslandDatabase : IDisposable
                 PRAGMA user_version = 1;
                 """);
         }
+
+        if (version < 2)
+        {
+            // Шаг 2 — шаблоны текста.
+            Execute(
+                """
+                CREATE TABLE IF NOT EXISTS snippets (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  title TEXT NOT NULL,
+                  body TEXT NOT NULL,
+                  uses INTEGER NOT NULL DEFAULT 0,
+                  updated INTEGER NOT NULL
+                );
+                PRAGMA user_version = 2;
+                """);
+        }
     }
 
     private int Version()

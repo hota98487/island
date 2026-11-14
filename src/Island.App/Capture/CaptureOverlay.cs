@@ -297,7 +297,7 @@ internal sealed class CaptureOverlay : Window
 
     private static Border Badge() => new()
     {
-        Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x1C, 0x1C, 0x1E)),
+        Background = Ui.ToastBack,
         CornerRadius = new CornerRadius(9),
         Padding = new Thickness(10, 5, 10, 5),
         Child = Ui.Label("", 12.5, weight: FontWeights.Medium),

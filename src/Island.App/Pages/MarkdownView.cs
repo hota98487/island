@@ -13,8 +13,8 @@ internal static class MarkdownView
 {
     private const double FontSize = 13.5;
 
-    private static readonly SolidColorBrush CodeBack = new(Color.FromRgb(0x12, 0x12, 0x14));
-    private static readonly SolidColorBrush InlineCodeBack = new(Color.FromArgb(0x22, 255, 255, 255));
+    private static SolidColorBrush CodeBack => Ui.Deep;
+    private static SolidColorBrush InlineCodeBack => Ui.ChipHover;
 
     /// <param name="copy">Как скопировать текст (кнопка у блока кода).</param>
     public static StackPanel Render(string text, Action<string> copy)

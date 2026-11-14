@@ -171,6 +171,79 @@ public sealed class IslandSettings
     /// <summary>Блоки страницы «Виджеты» в порядке показа.</summary>
     public List<WidgetSettings> Widgets { get; set; } = WidgetSettings.Defaults();
 
+    // ── Тема и звуки ─────────────────────────────────────────────────────────
+
+    /// <summary>dark, light или system — как приложения Windows.</summary>
+    public string Theme { get; set; } = "dark";
+
+    /// <summary>Цвет свёрнутой пилюли в светлой теме.</summary>
+    public string LightPillColor { get; set; } = "#FFFFFF";
+
+    /// <summary>Цвет раскрытой панели в светлой теме.</summary>
+    public string LightPanelColor { get; set; } = "#F2F2F7";
+
+    /// <summary>Тихие звуки интерфейса: раскрытие, уведомление, сработавший таймер.</summary>
+    public bool UiSounds { get; set; } = true;
+
+    /// <summary>Громкость звуков интерфейса, 0..1.</summary>
+    public double SoundVolume { get; set; } = 0.35;
+
+    // ── Положение и размер ───────────────────────────────────────────────────
+
+    /// <summary>left, center или right — у какого края стоит остров.</summary>
+    public string Position { get; set; } = "center";
+
+    /// <summary>Отступ от бокового края экрана, если остров стоит слева или справа.</summary>
+    public int SideMargin { get; set; } = 16;
+
+    /// <summary>small, medium или large — высота пилюли и размер её содержимого.</summary>
+    public string PillSize { get; set; } = "medium";
+
+    /// <summary>Имена процессов (без .exe), пока активно окно которых остров прячется.</summary>
+    public List<string> HiddenApps { get; set; } = [];
+
+    // ── Энергосбережение ─────────────────────────────────────────────────────
+
+    /// <summary>auto — от батареи, on — всегда, off — никогда.</summary>
+    public string PowerSaver { get; set; } = "auto";
+
+    // ── Помодоро ─────────────────────────────────────────────────────────────
+
+    public int PomodoroWork { get; set; } = 25;
+
+    public int PomodoroShortBreak { get; set; } = 5;
+
+    public int PomodoroLongBreak { get; set; } = 15;
+
+    /// <summary>Через сколько рабочих отрезков длинный перерыв.</summary>
+    public int PomodoroRounds { get; set; } = 4;
+
+    // ── Программы и микрофон ─────────────────────────────────────────────────
+
+    /// <summary>Программы в нижней полоске панели, до шести.</summary>
+    public List<PinnedApp> PinnedApps { get; set; } = [];
+
+    /// <summary>Сообщать, какая программа включила микрофон или камеру.</summary>
+    public bool MicAppNames { get; set; } = true;
+
+    // ── Горячие клавиши ──────────────────────────────────────────────────────
+
+    /// <summary>Действие → сочетание вида «Ctrl+Alt+Up». Пустое значение — без сочетания.</summary>
+    public Dictionary<string, string> Hotkeys { get; set; } = DefaultHotkeys();
+
+    public static Dictionary<string, string> DefaultHotkeys() => new()
+    {
+        ["command"] = "Alt+Space",
+        ["quit"] = "Ctrl+Alt+Shift+Q",
+        ["volume-up"] = "Ctrl+Alt+Up",
+        ["volume-down"] = "Ctrl+Alt+Down",
+        ["brightness-up"] = "Ctrl+Alt+PageUp",
+        ["brightness-down"] = "Ctrl+Alt+PageDown",
+        ["audio"] = "Ctrl+Alt+A",
+        ["translate"] = "Ctrl+Alt+T",
+        ["voice"] = "Ctrl+Alt+M"
+    };
+
     // ── Обновления и лицензия ────────────────────────────────────────────────
 
     public bool AutoUpdate { get; set; } = true;
@@ -227,7 +300,66 @@ public sealed class IslandSettings
         Widgets.RemoveAll(widget => widget is null || string.IsNullOrWhiteSpace(widget.Type));
         if (Widgets.Count > 12)
             Widgets = Widgets.Take(12).ToList();
+
+        if (Theme is not ("dark" or "light" or "system"))
+            Theme = "dark";
+        if (string.IsNullOrWhiteSpace(LightPillColor))
+            LightPillColor = "#FFFFFF";
+        if (string.IsNullOrWhiteSpace(LightPanelColor))
+            LightPanelColor = "#F2F2F7";
+        if (double.IsNaN(SoundVolume) || double.IsInfinity(SoundVolume))
+            SoundVolume = 0.35;
+        SoundVolume = Math.Clamp(SoundVolume, 0, 1);
+
+        if (Position is not ("left" or "center" or "right"))
+            Position = "center";
+        SideMargin = Math.Clamp(SideMargin, 0, 400);
+        if (PillSize is not ("small" or "medium" or "large"))
+            PillSize = "medium";
+        HiddenApps ??= [];
+        HiddenApps = HiddenApps
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Select(name => name.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(40)
+            .ToList();
+
+        if (PowerSaver is not ("auto" or "on" or "off"))
+            PowerSaver = "auto";
+
+        PomodoroWork = Math.Clamp(PomodoroWork, 1, 180);
+        PomodoroShortBreak = Math.Clamp(PomodoroShortBreak, 1, 60);
+        PomodoroLongBreak = Math.Clamp(PomodoroLongBreak, 1, 90);
+        PomodoroRounds = Math.Clamp(PomodoroRounds, 1, 12);
+
+        PinnedApps ??= [];
+        PinnedApps.RemoveAll(app => app is null || string.IsNullOrWhiteSpace(app.ShellId));
+        if (PinnedApps.Count > MaxPinnedApps)
+            PinnedApps = PinnedApps.Take(MaxPinnedApps).ToList();
+
+        Hotkeys ??= DefaultHotkeys();
     }
+
+    public const int MaxPinnedApps = 6;
+
+    /// <summary>Тема, которая действует сейчас: для «system» решает Windows.</summary>
+    public bool IsLight(bool windowsDark) => Theme switch
+    {
+        "light" => true,
+        "system" => !windowsDark,
+        _ => false
+    };
+}
+
+/// <summary>Программа в нижней полоске панели.</summary>
+public sealed class PinnedApp
+{
+    public string Name { get; set; } = "";
+
+    /// <summary>Имя внутри shell:AppsFolder либо путь к файлу или ярлыку.</summary>
+    public string ShellId { get; set; } = "";
+
+    public bool InAppsFolder { get; set; }
 }
 
 /// <summary>Один блок страницы «Виджеты».</summary>

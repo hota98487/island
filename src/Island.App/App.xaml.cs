@@ -91,6 +91,9 @@ public partial class App : Application
 
         var settings = new SettingsStore();
         settings.Load();
+
+        // Палитра нужна раньше первого окна: общие кисти создаются на потоке интерфейса.
+        Island.App.Controls.Ui.ApplyTheme(settings.Current.IsLight(Island.Platform.Personalization.ThemeSwitch.IsDark()));
         _services = new IslandServices(settings);
         _services.Start();
 

@@ -36,6 +36,9 @@ public partial class IslandWindow : Window
     /// <summary>Высота окна для невысоких страниц («Главная», буфер, погода).</summary>
     private const double MediumHeight = 490;
 
+    /// <summary>Отступ панели от края окна: панель уже окна на запас под тень и перелёт.</summary>
+    private const double PanelInset = (HostWidth - IslandMotion.PanelWidth) / 2;
+
     private enum Loop
     {
         /// <summary>Ничего не движется: редкий опрос курсора.</summary>
@@ -104,6 +107,7 @@ public partial class IslandWindow : Window
     private readonly BeatDetector _beat = new();
     private readonly int[] _shape = new int[IslandOutline.PointCount * 2];
     private bool _glass;
+    private double _pillScale = 1;
     private bool _gesture;
     private bool _gestureOnPill;
     private bool _gestureOverPill;
@@ -141,11 +145,20 @@ public partial class IslandWindow : Window
         Drop += OnDrop;
 
         services.Notified += OnNotified;
+        services.PomodoroClicked = () => OpenPinned("pomodoro");
+        services.ThemeChanged += ApplySettings;
         services.Settings.Changed += ApplySettings;
         _timer.Tick += (_, _) =>
         {
-            if (_loop != Loop.Fast)
+            // В энергосбережении быстрые кадры тоже идут от таймера, а не от каждого кадра монитора.
+            if (_loop != Loop.Fast || _services.PowerSaving)
                 Frame();
+        };
+        services.PowerSavingChanged += () =>
+        {
+            var loop = _loop;
+            _loop = (Loop)(-1);
+            SetLoop(loop);
         };
 
         _home = ScreenCapture.Monitors().FirstOrDefault(monitor => monitor.Primary, ScreenCapture.MonitorAtCursor());
@@ -234,7 +247,7 @@ public partial class IslandWindow : Window
         var width = _motion.Width;
         var height = _motion.Height;
         var radius = _motion.Radius;
-        var relX = cursor.X - HostWidth / 2;
+        var relX = cursor.X - CenterX(width);
         var relY = cursor.Y - (BodyTop + height / 2);
         var distance = IslandOutline.SignedDistance(relX, relY, width / 2, height / 2, radius);
         var expanded = _state.Mode == IslandMode.Expanded;
@@ -257,7 +270,7 @@ public partial class IslandWindow : Window
             EndTextInput(restoreFocus: true);
 
         _motion.SetMode(_state.Mode);
-        _motion.SetPillWidth(_compact.DesiredPillWidth);
+        _motion.SetPillWidth(_compact.DesiredPillWidth * _pillScale);
         _motion.SetPanelHeight(_panel.DesiredHeight, MaxPanelHeight());
         FitHost(expanded);
 
@@ -269,12 +282,12 @@ public partial class IslandWindow : Window
         // Удар в музыке — короткий выгиб нижней кромки: пилюля пульсирует в такт.
         if (!playing)
             _beat.Reset();
-        else if (Options.BeatPulse && Options.LiquidWave && _beat.Step(peak, dt))
+        else if (Options.BeatPulse && Options.LiquidWave && !_services.PowerSaving && _beat.Step(peak, dt))
             _edge.Beat(_beat.Strength);
 
         var near = distance < IslandOutline.Influence;
         var hasActivity = _services.Hub.Active.Count > 0 || _toast is not null;
-        _edge.AmbientTarget = !Options.LiquidWave
+        _edge.AmbientTarget = !Options.LiquidWave || _services.PowerSaving
             ? 0
             : expanded
                 ? 0.65
@@ -344,10 +357,16 @@ public partial class IslandWindow : Window
             return;
 
         _loop = loop;
-        _timer.Interval = TimeSpan.FromMilliseconds(loop == Loop.Idle ? 120 : 33);
+        var saving = _services.PowerSaving;
+        _timer.Interval = TimeSpan.FromMilliseconds(loop switch
+        {
+            Loop.Idle => saving ? 250 : 120,
+            Loop.Ambient => saving ? 66 : 33,
+            _ => saving ? 22 : 33
+        });
         if (!_timer.IsEnabled)
             _timer.Start();
-        HookRendering(loop == Loop.Fast);
+        HookRendering(loop == Loop.Fast && !saving);
     }
 
     private void HookRendering(bool hook)
@@ -368,7 +387,8 @@ public partial class IslandWindow : Window
         if (Hwnd == IntPtr.Zero)
             return;
 
-        var hide = Options.HideInFullscreen && _suspended == 0 && !Offscreen && FullscreenDetector.IsFullscreen(Hwnd, _home.Handle);
+        var hide = _suspended == 0 && !Offscreen
+                   && ((Options.HideInFullscreen && FullscreenDetector.IsFullscreen(Hwnd, _home.Handle)) || HiddenForApp());
         if (hide != _hiddenByFullscreen)
         {
             _hiddenByFullscreen = hide;
@@ -382,7 +402,7 @@ public partial class IslandWindow : Window
         {
             var point = MonitorLayout.CursorPhysical();
             var under = ScreenCapture.MonitorAtCursor();
-            var centre = under.Left + under.Width / 2;
+            var centre = WindowLeft(under) + CenterX(_motion.PillWidthTarget) * under.Scale;
             if (under.Handle != _home.Handle && point.Y <= under.Top + 10 * under.Scale && Math.Abs(point.X - centre) < 220 * under.Scale)
                 _home = under;
         }
@@ -395,7 +415,7 @@ public partial class IslandWindow : Window
         if (Hwnd == IntPtr.Zero)
             return;
 
-        var x = Offscreen ? -20000 : (int)Math.Round(_home.Left + (_home.Width - HostWidth * _home.Scale) / 2);
+        var x = Offscreen ? -20000 : WindowLeft(_home);
         var y = Offscreen ? -20000 : (int)Math.Round(_home.Top + (Options.TopOffset - BodyTop) * _home.Scale);
         var bounds = WindowChrome.Bounds(Hwnd);
         if (Math.Abs(bounds.Left - x) > 1 || Math.Abs(bounds.Top - y) > 1)
@@ -407,8 +427,38 @@ public partial class IslandWindow : Window
         if (cursorPx.Y > _home.Top + 2 * _home.Scale || cursorPx.Y < _home.Top)
             return false;
 
-        var centre = _home.Left + _home.Width / 2.0;
+        var centre = WindowLeft(_home) + CenterX(pillWidth) * _home.Scale;
         return Math.Abs(cursorPx.X - centre) < (pillWidth / 2 + 28) * _home.Scale;
+    }
+
+    /// <summary>
+    /// Середина острова в координатах окна при ширине <paramref name="width"/>. У края экрана
+    /// остров прижат к краю и растёт от него; панель во всю ширину стоит одинаково при любом выборе.
+    /// </summary>
+    private double CenterX(double width) => Options.Position switch
+    {
+        "left" => PanelInset + width / 2,
+        "right" => HostWidth - PanelInset - width / 2,
+        _ => HostWidth / 2
+    };
+
+    /// <summary>Левый край окна на мониторе, физические пиксели.</summary>
+    private int WindowLeft(ScreenMonitor monitor) => Options.Position switch
+    {
+        "left" => (int)Math.Round(monitor.Left + (Options.SideMargin - PanelInset) * monitor.Scale),
+        "right" => (int)Math.Round(monitor.Left + monitor.Width - (HostWidth - PanelInset + Options.SideMargin) * monitor.Scale),
+        _ => (int)Math.Round(monitor.Left + (monitor.Width - HostWidth * monitor.Scale) / 2)
+    };
+
+    /// <summary>Активна программа из списка «прятать остров» в настройках.</summary>
+    private bool HiddenForApp()
+    {
+        var hidden = Options.HiddenApps;
+        if (hidden.Count == 0)
+            return false;
+
+        var name = ForegroundApp.ProcessName(Hwnd);
+        return name.Length > 0 && hidden.Contains(name, StringComparer.OrdinalIgnoreCase);
     }
 
     private double MaxPanelHeight()
@@ -432,11 +482,16 @@ public partial class IslandWindow : Window
         if (held && !live && !_drawnLive)
             return;
 
-        var originX = HostWidth / 2;
+        var originX = CenterX(width);
         var originY = BodyTop + height / 2;
 
         if (!held)
         {
+            // Содержимое пилюли стоит по её середине — у края экрана середина едет вместе с шириной.
+            var compactLeft = originX - HostWidth / 2;
+            if (Math.Abs(Canvas.GetLeft(CompactHost) - compactLeft) > 0.05)
+                Canvas.SetLeft(CompactHost, compactLeft);
+
             // Обрезка содержимого и тень — простые скруглённые прямоугольники:
             // они меняются только вместе с размером, а не с каждой волной.
             var box = new Rect(originX - width / 2, BodyTop, width, height);
@@ -625,12 +680,50 @@ public partial class IslandWindow : Window
 
     // ── Внешний вид ──────────────────────────────────────────────────────────
 
+    private static readonly Brush LightRim = CreateLightRim();
+
+    private static LinearGradientBrush CreateLightRim()
+    {
+        var brush = new LinearGradientBrush { StartPoint = new Point(0.5, 0), EndPoint = new Point(0.5, 1) };
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x22, 0, 0, 0), 0));
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x12, 0, 0, 0), 0.35));
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x10, 0, 0, 0), 0.78));
+        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x1C, 0, 0, 0), 1));
+        brush.Freeze();
+        return brush;
+    }
+
     private void ApplySettings()
     {
         var options = Options;
-        _pillColor = Ui.ParseColor(options.PillColor, Colors.Black);
-        _panelColor = Ui.ParseColor(options.PanelColor, Color.FromRgb(0x1C, 0x1C, 0x1E));
+
+        // Тема: светлая, тёмная или как в Windows. Палитра меняется до того, как страницы
+        // перечитают настройки, — они видят уже новую тему.
+        var light = options.IsLight(Platform.Personalization.ThemeSwitch.IsDark());
+        Ui.ApplyTheme(light);
+        _pillColor = light ? Ui.ParseColor(options.LightPillColor, Colors.White) : Ui.ParseColor(options.PillColor, Colors.Black);
+        _panelColor = light ? Ui.ParseColor(options.LightPanelColor, Color.FromRgb(0xF2, 0xF2, 0xF7)) : Ui.ParseColor(options.PanelColor, Color.FromRgb(0x1C, 0x1C, 0x1E));
+        var rim = light ? LightRim : (Brush)FindResource("IslandRimBrush");
+        BodyPath.Stroke = rim;
+        BodyEdge.Stroke = rim;
         _glass = options.GlassMode && !Offscreen;
+
+        // Размер пилюли: высота, ширина и содержимое масштабируются вместе.
+        _pillScale = options.PillSize switch
+        {
+            "small" => 0.86,
+            "large" => 1.16,
+            _ => 1.0
+        };
+        _motion.SetPillScale(_pillScale);
+        CompactHost.Height = _motion.PillHeight;
+        _compact.LayoutTransform = Math.Abs(_pillScale - 1) < 0.01 ? Transform.Identity : new ScaleTransform(_pillScale, _pillScale);
+        PanelScale.CenterX = options.Position switch
+        {
+            "left" => 0,
+            "right" => IslandMotion.PanelWidth,
+            _ => IslandMotion.PanelWidth / 2
+        };
         _fillOpacity = _glass ? Math.Min(options.Opacity, 0.52) : options.Opacity;
         Ui.SetAccent(Ui.ParseColor(options.AccentColor, Color.FromRgb(0x0A, 0x84, 0xFF)));
 
@@ -802,6 +895,8 @@ public partial class IslandWindow : Window
         if (_suspended > 0 || _hiddenByFullscreen)
             return;
 
+        if (_state.Mode != IslandMode.Expanded)
+            _services.Chime("open");
         _state.Pinned = true;
         _state.Open();
         if (page is not null)
@@ -822,6 +917,8 @@ public partial class IslandWindow : Window
 
     internal void Collapse()
     {
+        if (_state.Mode == IslandMode.Expanded)
+            _services.Chime("close");
         EndTextInput(restoreFocus: false);
         _state.Close();
         _panel.RefreshHeader();
@@ -858,6 +955,10 @@ public partial class IslandWindow : Window
     /// <summary>Уведомление с меткой показывается сразу и заменяет прежнее с той же меткой; остальные встают в очередь.</summary>
     private void OnNotified(ToastInfo toast)
     {
+        // Мягкий щелчок для обычных сообщений; громкость и яркость (с меткой) — без звука.
+        if (toast.Tag is null && !toast.Ambient && toast.Kind is "ok" or "info")
+            _services.Chime("toast");
+
         if (toast.Tag is null)
         {
             _toasts.Enqueue(toast);
@@ -901,6 +1002,8 @@ public partial class IslandWindow : Window
             return;
         }
 
+        if (_state.Mode != IslandMode.Expanded)
+            _services.Chime("open");
         _state.Open();
     }
 

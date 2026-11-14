@@ -166,7 +166,9 @@ public sealed class CharacterView : FrameworkElement
             var center = new Point(side * 6.6, 0);
             var halfW = 4.7 * wide;
             var halfH = 6.6 * wide * open;
-            context.DrawRoundedRectangle(White, null, new Rect(center.X - halfW, center.Y - halfH, halfW * 2, halfH * 2), Math.Min(halfW, halfH), Math.Min(halfW, halfH));
+            // На светлой пилюле белый глаз обводится тонкой линией, иначе он сливается с фоном.
+            var rim = Ui.IsLight ? new Pen(Ui.EyeRim, 0.9) : null;
+            context.DrawRoundedRectangle(White, rim, new Rect(center.X - halfW, center.Y - halfH, halfW * 2, halfH * 2), Math.Min(halfW, halfH), Math.Min(halfW, halfH));
             if (open < 0.35)
                 continue;
 
@@ -367,9 +369,9 @@ public sealed class EqualizerBars : FrameworkElement
 public sealed class WeatherIcon : FrameworkElement
 {
     private static readonly Brush Sun = new SolidColorBrush(Color.FromRgb(0xFF, 0xD6, 0x0A));
-    private static readonly Brush MoonFill = new SolidColorBrush(Color.FromRgb(0xE5, 0xE5, 0xEA));
-    private static readonly Brush Cloud = new SolidColorBrush(Color.FromRgb(0xD1, 0xD1, 0xD6));
-    private static readonly Brush DarkCloud = new SolidColorBrush(Color.FromRgb(0x9A, 0x9A, 0xA2));
+    private static Brush MoonFill => Ui.MoonFill;
+    private static Brush Cloud => Ui.Cloud;
+    private static Brush DarkCloud => Ui.DarkCloud;
     private static readonly Brush Water = new SolidColorBrush(Color.FromRgb(0x64, 0xD2, 0xFF));
 
     private string _kind = "cloudy";

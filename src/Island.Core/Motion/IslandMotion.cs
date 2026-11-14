@@ -9,8 +9,9 @@ namespace Island.Core.Motion;
 /// </summary>
 public sealed class IslandMotion
 {
-    public const double PillHeight = 38;
-    public const double PillMinWidth = 132;
+    public const double DefaultPillHeight = 38;
+    public const double DefaultPillMinWidth = 132;
+    public const double DefaultPillMaxWidth = 460;
     public const double PanelWidth = 820;
     public const double PanelRadius = 36;
     public const double MinPanelHeight = 180;
@@ -19,6 +20,22 @@ public sealed class IslandMotion
     private readonly Spring _pillWidth = new(176) { Stiffness = 380, Damping = 30 };
     private readonly Spring _panelHeight = new(316) { Stiffness = 330, Damping = 31 };
     private double _lastBottomVelocity;
+
+    /// <summary>Высота свёрнутой пилюли — зависит от выбранного размера.</summary>
+    public double PillHeight { get; private set; } = DefaultPillHeight;
+
+    public double PillMinWidth { get; private set; } = DefaultPillMinWidth;
+
+    public double PillMaxWidth { get; private set; } = DefaultPillMaxWidth;
+
+    /// <summary>Масштаб пилюли: 1 — обычная, меньше — компактная, больше — крупная.</summary>
+    public void SetPillScale(double scale)
+    {
+        var value = Math.Clamp(scale, 0.7, 1.4);
+        PillHeight = Math.Round(DefaultPillHeight * value);
+        PillMinWidth = Math.Round(DefaultPillMinWidth * value);
+        PillMaxWidth = Math.Round(DefaultPillMaxWidth * value);
+    }
 
     /// <summary>Прогресс раскрытия с перелётом: от −0.04 до 1.05.</summary>
     public double Open => Math.Clamp(_open.Value, -0.04, 1.05);
@@ -42,7 +59,7 @@ public sealed class IslandMotion
 
     public bool IsOpening => _open.Target > 0.5;
 
-    public void SetPillWidth(double width) => _pillWidth.Target = Math.Clamp(width, PillMinWidth, 460);
+    public void SetPillWidth(double width) => _pillWidth.Target = Math.Clamp(width, PillMinWidth, PillMaxWidth);
 
     public void SetPanelHeight(double height, double max = 820)
     {

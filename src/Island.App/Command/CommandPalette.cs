@@ -40,12 +40,19 @@ internal sealed class CommandPalette : Window
     private int _fileSlot;
     private string _foundFor = "";
     private IReadOnlyList<string> _foundFiles = [];
+    private IntPtr _previous;
+    private readonly List<string> _history;
+    private int _historyIndex = -1;
+
+    private const string HistoryKey = "palette.history";
+    private const int HistoryLimit = 25;
 
     public CommandPalette(IslandServices services, IslandWindow island, IslandActions actions)
     {
         _services = services;
         _island = island;
         _actions = actions;
+        _history = LoadHistory();
 
         Title = "Island — команда";
         Width = PaletteWidth + 60;
@@ -91,8 +98,8 @@ internal sealed class CommandPalette : Window
         {
             Child = body,
             Width = PaletteWidth,
-            Background = new SolidColorBrush(Color.FromArgb(0xF7, 0x1C, 0x1C, 0x1E)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x38, 255, 255, 255)),
+            Background = Ui.WindowBack,
+            BorderBrush = Ui.SurfaceStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(20),
             Margin = new Thickness(30, 16, 30, 40),
@@ -111,6 +118,12 @@ internal sealed class CommandPalette : Window
 
     public void Open(string? text)
     {
+        // Окно, где работал пользователь: туда вставляются шаблоны текста.
+        var foreground = ForegroundTracker.Current();
+        if (foreground != new WindowInteropHelper(this).Handle && foreground != _island.Hwnd)
+            _previous = foreground;
+
+        _historyIndex = -1;
         _input.Text = text ?? "";
         _input.CaretIndex = _input.Text.Length;
         Refresh();
@@ -148,6 +161,12 @@ internal sealed class CommandPalette : Window
             case Key.Escape:
                 Hide();
                 break;
+            case Key.Up when Keyboard.Modifiers == ModifierKeys.Control:
+                StepHistory(1);
+                break;
+            case Key.Down when Keyboard.Modifiers == ModifierKeys.Control:
+                StepHistory(-1);
+                break;
             case Key.Down:
                 Select(_selected + 1);
                 break;
@@ -156,6 +175,16 @@ internal sealed class CommandPalette : Window
                 break;
             case Key.Enter:
                 Execute(_selected);
+                break;
+            case Key.P when Keyboard.Modifiers == ModifierKeys.Control:
+                if (_selected >= 0 && _selected < _results.Count && _results[_selected].App is { } app)
+                {
+                    _actions.TogglePinnedApp(app);
+                    var selected = _selected;
+                    Refresh();
+                    Select(selected);
+                }
+
                 break;
             default:
                 return;
@@ -175,7 +204,9 @@ internal sealed class CommandPalette : Window
         {
             case ParsedKind.Empty:
                 AddSuggestions();
-                _footer.Text = "↑↓ — выбор   ·   Enter — выполнить   ·   Esc — закрыть";
+                _footer.Text = _history.Count > 0
+                    ? "↑↓ — выбор   ·   Enter — выполнить   ·   Ctrl+↑ — прошлые запросы   ·   Esc — закрыть"
+                    : "↑↓ — выбор   ·   Enter — выполнить   ·   Esc — закрыть";
                 break;
 
             case ParsedKind.Calculate:
@@ -208,7 +239,11 @@ internal sealed class CommandPalette : Window
 
             default:
                 AddMatches(text);
-                _footer.Text = _services.Apps.IsLoaded ? "↑↓ — выбор   ·   Enter — выполнить" : "Список приложений ещё загружается…";
+                _footer.Text = !_services.Apps.IsLoaded
+                    ? "Список приложений ещё загружается…"
+                    : _results.Any(result => result.App is not null)
+                        ? "↑↓ — выбор   ·   Enter — выполнить   ·   Ctrl+P — закрепить программу в полоске"
+                        : "↑↓ — выбор   ·   Enter — выполнить";
                 break;
         }
 
@@ -217,6 +252,16 @@ internal sealed class CommandPalette : Window
 
     private void AddSuggestions()
     {
+        // Недавние запросы: Enter подставляет запрос в строку, второй Enter выполняет.
+        foreach (var query in _history.Take(4))
+        {
+            _results.Add(new Result(query, "Недавний запрос — Enter подставит его в строку", Icons.History, () =>
+            {
+                _input.Text = query;
+                _input.CaretIndex = query.Length;
+            }, KeepOpen: true));
+        }
+
         foreach (var id in new[] { "region", "ocr", "record", "picker", "plain" })
         {
             if (IslandActions.Catalog.FirstOrDefault(tool => tool.Id == id) is { } tool)
@@ -230,7 +275,7 @@ internal sealed class CommandPalette : Window
     private void AddMatches(string text)
     {
         foreach (var app in _services.Apps.Search(text, 6))
-            _results.Add(new Result(app.Name, "Приложение", Icons.App, () => AppCatalog.Launch(app), app.ParsingName));
+            _results.Add(new Result(app.Name, _actions.IsAppPinned(app.ShellId) ? "Приложение · в полоске панели" : "Приложение", Icons.App, () => AppCatalog.Launch(app), app.ParsingName, App: app));
 
         foreach (var tool in IslandActions.Catalog.Where(tool => Matches(tool.Title, text)))
             _results.Add(new Result(tool.Title, tool.Hint, tool.Glyph, () => _actions.Run(tool.Id)));
@@ -241,7 +286,8 @@ internal sealed class CommandPalette : Window
             ("Таймеры", "timers", Icons.Timer), ("Погода", "weather", Icons.Sun), ("Центр управления", "control", Icons.Control),
             ("Персонажи", "heroes", Icons.Emoji), ("Чат", "chat", Icons.Chat), ("Календарь", "calendar", Icons.Calendar),
             ("Виджеты", "widgets", Icons.Widgets), ("История снимков", "shots", Icons.Gallery), ("Переводчик", "translate", Icons.Translate),
-            ("Телефон", "phone", Icons.Phone)
+            ("Телефон", "phone", Icons.Phone), ("Микшер — громкость приложений", "mixer", Icons.Mixer),
+            ("Шаблоны текста", "snippets", Icons.Snippet), ("Недавние файлы и загрузки", "recent", Icons.History), ("Помодоро — фокус и перерывы", "pomodoro", Icons.Focus)
         ];
         foreach (var (title, page, glyph) in pages.Where(page => Matches(page.Title, text)))
             _results.Add(new Result(title, "Раздел острова", glyph, () => _island.OpenPinned(page)));
@@ -257,6 +303,17 @@ internal sealed class CommandPalette : Window
             _results.Add(new Result(System.IO.Path.GetFileName(file), System.IO.Path.GetDirectoryName(file) ?? "", Icons.Document, () => IslandActions.OpenExternal(file), file));
         if (_foundFor != text)
             _ = FindFilesAsync(text);
+
+        foreach (var snippet in _services.Snippets.List(text, 3))
+        {
+            var preview = snippet.Body.ReplaceLineEndings(" ");
+            _results.Add(new Result(snippet.Title, "Шаблон — Enter вставит: " + (preview.Length > 60 ? preview[..60] + "…" : preview), Icons.Snippet, () =>
+            {
+                var expanded = SnippetStore.Expand(snippet.Body, IslandServices.ClipboardText(), DateTime.Now);
+                _services.PasteText(expanded, _previous);
+                _services.Snippets.MarkUsed(snippet.Id);
+            }));
+        }
 
         foreach (var note in _services.Notes.List(text).Take(3))
             _results.Add(new Result(note.Title, "Заметка", Icons.Note, () => _island.OpenPinned("notes")));
@@ -366,6 +423,13 @@ internal sealed class CommandPalette : Window
             return;
 
         var result = _results[index];
+        if (result.KeepOpen)
+        {
+            result.Run();
+            return;
+        }
+
+        Remember(_input.Text.Trim());
         Hide();
         try
         {
@@ -398,5 +462,62 @@ internal sealed class CommandPalette : Window
 
     /// <param name="ParsingName">Имя для оболочки, по которому берётся настоящий значок.</param>
     /// <param name="Arguments">Аргументы rundll32 для системных действий.</param>
-    private sealed record Result(string Title, string Subtitle, string Glyph, Action Run, string? ParsingName = null, string? Arguments = null);
+    /// <param name="App">Приложение — его можно закрепить в полоске панели (Ctrl+P).</param>
+    /// <param name="KeepOpen">Действие не закрывает строку (подставить прошлый запрос).</param>
+    private sealed record Result(string Title, string Subtitle, string Glyph, Action Run, string? ParsingName = null, string? Arguments = null, AppEntry? App = null, bool KeepOpen = false);
+
+    // ── История запросов ─────────────────────────────────────────────────────
+
+    /// <param name="direction">1 — более старый запрос, −1 — более новый.</param>
+    private void StepHistory(int direction)
+    {
+        if (_history.Count == 0)
+            return;
+
+        _historyIndex = Math.Clamp(_historyIndex + direction, -1, _history.Count - 1);
+        _input.Text = _historyIndex < 0 ? "" : _history[_historyIndex];
+        _input.CaretIndex = _input.Text.Length;
+    }
+
+    private void Remember(string query)
+    {
+        if (query.Length == 0)
+            return;
+
+        _history.RemoveAll(item => string.Equals(item, query, StringComparison.CurrentCultureIgnoreCase));
+        _history.Insert(0, query);
+        if (_history.Count > HistoryLimit)
+            _history.RemoveRange(HistoryLimit, _history.Count - HistoryLimit);
+
+        try
+        {
+            _services.Values.Set(HistoryKey, System.Text.Json.JsonSerializer.Serialize(_history));
+        }
+        catch (Exception ex)
+        {
+            App.Log(ex);
+        }
+    }
+
+    private List<string> LoadHistory()
+    {
+        try
+        {
+            return _services.Values.Get(HistoryKey) is { } json
+                ? System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? []
+                : [];
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>Стирает историю запросов (кнопка в настройках).</summary>
+    public void ClearHistory()
+    {
+        _history.Clear();
+        _historyIndex = -1;
+        _services.Values.Remove(HistoryKey);
+    }
 }

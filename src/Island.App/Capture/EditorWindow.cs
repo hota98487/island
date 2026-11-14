@@ -101,8 +101,8 @@ internal sealed class EditorWindow : Window
         Content = new Border
         {
             Child = body,
-            Background = new SolidColorBrush(Color.FromRgb(0x1C, 0x1C, 0x1E)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x30, 255, 255, 255)),
+            Background = Ui.WindowBack,
+            BorderBrush = Ui.SurfaceStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(18),
             Margin = new Thickness(18),
@@ -232,7 +232,7 @@ internal sealed class EditorWindow : Window
     {
         _color = color;
         foreach (var swatch in _swatches)
-            swatch.BorderBrush = (Color)swatch.Tag == color ? Brushes.White : Brushes.Transparent;
+            swatch.BorderBrush = (Color)swatch.Tag == color ? Ui.Text : Brushes.Transparent;
         if (_editing is not null)
             _editing.Foreground = new SolidColorBrush(color);
     }

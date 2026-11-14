@@ -25,14 +25,14 @@ internal sealed class WebAuthWindow : Window
         MinWidth = 420;
         MinHeight = 520;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        Background = new SolidColorBrush(Color.FromRgb(0x18, 0x18, 0x1B));
+        Background = Ui.WindowBack;
         Foreground = Ui.Text;
         FontFamily = Ui.TextFont;
 
         var root = Ui.Rows("38", "*");
 
         var bar = Ui.Columns("auto", "*");
-        bar.Background = new SolidColorBrush(Color.FromRgb(0x14, 0x14, 0x16));
+        bar.Background = Ui.SideBack;
         bar.Children.Add(Ui.Icon(Icons.Lock, 12, Ui.Green).Margin(14, 0, 8, 0).At(0, 0));
         _address.Text = FormatHost(initialUri);
         bar.Children.Add(_address.At(0, 1));

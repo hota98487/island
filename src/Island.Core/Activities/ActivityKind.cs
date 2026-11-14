@@ -10,5 +10,11 @@ public enum ActivityKind
     Camera,
     Vpn,
     Recording,
-    Update
+    Update,
+
+    /// <summary>Рабочий отрезок помодоро.</summary>
+    Pomodoro,
+
+    /// <summary>Перерыв помодоро.</summary>
+    Break
 }

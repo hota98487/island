@@ -30,9 +30,6 @@ public partial class IslandWindow
         {
             _tray = new TrayIcon(Hwnd) { Menu = BuildTrayMenu };
             _tray.Clicked += () => HandleCommand("toggle");
-            WindowChrome.TryRegisterExitHotkey(Hwnd);
-            if (!WindowChrome.TryRegisterCommandHotkey(Hwnd))
-                _services.Notify("Alt+Пробел занят другой программой", Icons.Warning, "warn");
             AddClipboardFormatListener(Hwnd);
             _services.Media.Aimp.Receiver = Hwnd;
         }
@@ -58,9 +55,7 @@ public partial class IslandWindow
     {
         if (Hwnd != IntPtr.Zero && !Offscreen)
         {
-            foreach (var hotkey in QuickHotkeys)
-                WindowChrome.UnregisterHotkey(Hwnd, hotkey.Id);
-            WindowChrome.UnregisterHotkeys(Hwnd);
+            UnregisterAllHotkeys();
             RemoveClipboardFormatListener(Hwnd);
         }
 
@@ -68,79 +63,132 @@ public partial class IslandWindow
         _tray = null;
     }
 
-    // ── Горячие клавиши быстрых действий ─────────────────────────────────────
+    // ── Горячие клавиши ──────────────────────────────────────────────────────
 
-    private const int VolumeUpKey = 10;
-    private const int VolumeDownKey = 11;
-    private const int BrightnessUpKey = 12;
-    private const int BrightnessDownKey = 13;
-    private const int AudioDeviceKey = 14;
-    private const int TranslateKey = 15;
-    private const int VoiceKey = 16;
+    private const int HotkeyBase = 100;
 
-    /// <summary>Все сочетания — Ctrl+Alt+клавиша. Громкость и яркость повторяются при удержании.</summary>
-    private static readonly (int Id, int Key, bool Repeat, string Name)[] QuickHotkeys =
-    [
-        (VolumeUpKey, 0x26, true, "Ctrl+Alt+↑"),
-        (VolumeDownKey, 0x28, true, "Ctrl+Alt+↓"),
-        (BrightnessUpKey, 0x21, true, "Ctrl+Alt+PgUp"),
-        (BrightnessDownKey, 0x22, true, "Ctrl+Alt+PgDn"),
-        (AudioDeviceKey, 0x41, false, "Ctrl+Alt+A"),
-        (TranslateKey, 0x54, false, "Ctrl+Alt+T"),
-        (VoiceKey, 0x4D, false, "Ctrl+Alt+M")
-    ];
+    /// <summary>Зарегистрированные сочетания: номер в Windows → действие.</summary>
+    private readonly Dictionary<int, string> _hotkeys = [];
+    private string _hotkeySignature = "";
+    private bool _hotkeysSuspended;
 
-    private bool _hotkeysOn;
+    /// <summary>
+    /// Пока в настройках назначают новое сочетание, глобальные клавиши снимаются —
+    /// иначе Windows отдала бы нажатие острову, а не полю записи.
+    /// </summary>
+    internal void SetHotkeysSuspended(bool suspended)
+    {
+        _hotkeysSuspended = suspended;
+        ApplyHotkeys();
+    }
 
-    /// <summary>Включает или выключает сочетания вслед за настройкой.</summary>
+    /// <summary>Регистрирует сочетания из настроек. Повторно — только если что-то изменилось.</summary>
     private void ApplyHotkeys()
     {
-        if (Hwnd == IntPtr.Zero || Offscreen || Options.QuickHotkeys == _hotkeysOn)
+        if (Hwnd == IntPtr.Zero || Offscreen)
             return;
 
-        _hotkeysOn = Options.QuickHotkeys;
-        if (!_hotkeysOn)
-        {
-            foreach (var hotkey in QuickHotkeys)
-                WindowChrome.UnregisterHotkey(Hwnd, hotkey.Id);
+        var bindings = Options.Hotkeys
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.Value) && Hotkeys.Find(pair.Key) is { } action && (Options.QuickHotkeys || action.AlwaysOn))
+            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .ToList();
+        var signature = _hotkeysSuspended ? "suspended" : string.Join(";", bindings.Select(pair => pair.Key + "=" + pair.Value));
+        if (signature == _hotkeySignature)
             return;
-        }
+
+        _hotkeySignature = signature;
+        UnregisterAllHotkeys();
+        if (_hotkeysSuspended)
+            return;
 
         var busy = new List<string>();
-        foreach (var hotkey in QuickHotkeys)
+        var id = HotkeyBase;
+        foreach (var (actionId, combo) in bindings)
         {
-            if (!WindowChrome.TryRegisterHotkey(Hwnd, hotkey.Id, WindowChrome.ModControl | WindowChrome.ModAlt, hotkey.Key, hotkey.Repeat))
-                busy.Add(hotkey.Name);
+            var action = Hotkeys.Find(actionId)!;
+            if (!Hotkeys.TryParse(combo, out var modifiers, out var key))
+                continue;
+
+            if (WindowChrome.TryRegisterHotkey(Hwnd, id, modifiers, key, action.Repeat))
+                _hotkeys[id++] = actionId;
+            else
+                busy.Add(Hotkeys.Format(combo));
         }
 
         if (busy.Count > 0)
-            _services.Notify(new ToastInfo("Заняты другой программой: " + string.Join(", ", busy), Icons.Warning, "warn", 5, Ambient: true));
+            _services.Notify(new ToastInfo("Заняты другой программой: " + string.Join(", ", busy) + ". Нажмите, чтобы назначить другие", Icons.Warning, "warn", 6, () => Actions.OpenSettings("hotkeys"), Ambient: true));
     }
 
-    private void RunQuickHotkey(int id)
+    private void UnregisterAllHotkeys()
     {
-        switch (id)
+        foreach (var id in _hotkeys.Keys)
+            WindowChrome.UnregisterHotkey(Hwnd, id);
+        _hotkeys.Clear();
+    }
+
+    private void RunHotkey(string action)
+    {
+        switch (action)
         {
-            case VolumeUpKey:
+            case "command":
+                Actions.Run("command");
+                break;
+            case "toggle":
+                HandleCommand("toggle");
+                break;
+            case "quit":
+                RequestExit();
+                break;
+            case "focus":
+                Actions.ToggleFocus();
+                break;
+            case "volume-up":
                 Actions.AdjustVolume(0.02);
                 break;
-            case VolumeDownKey:
+            case "volume-down":
                 Actions.AdjustVolume(-0.02);
                 break;
-            case BrightnessUpKey:
+            case "brightness-up":
                 Actions.AdjustBrightness(10);
                 break;
-            case BrightnessDownKey:
+            case "brightness-down":
                 Actions.AdjustBrightness(-10);
                 break;
-            case AudioDeviceKey:
+            case "audio":
                 Actions.NextAudioDevice();
                 break;
-            case TranslateKey:
+            case "translate":
                 _ = Actions.TranslateSelectionAsync();
                 break;
-            case VoiceKey:
+            case "voice":
                 _ = Actions.VoiceNoteAsync();
+                break;
+            case "play-pause":
+                _ = _services.PlayPauseAsync();
+                break;
+            case "next-track":
+                _ = _services.NextAsync();
+                break;
+            case "previous-track":
+                _ = _services.PreviousAsync();
+                break;
+            case "pomodoro-toggle":
+                Actions.TogglePomodoro();
+                break;
+            default:
+                if (action.StartsWith("page:", StringComparison.Ordinal))
+                {
+                    var page = action[5..];
+                    if (_state.Mode == Core.State.IslandMode.Expanded && _panel.CurrentPage == page)
+                        Collapse();
+                    else
+                        OpenPinned(page);
+                }
+                else
+                {
+                    Actions.Run(action);
+                }
+
                 break;
         }
     }
@@ -155,7 +203,8 @@ public partial class IslandWindow
             new TrayItem("Открыть остров", () => OpenPinned("home")),
             new TrayItem("Закрепить раскрытым", TogglePin, Checked: IsPinned),
             new TrayItem("Не беспокоить", Actions.ToggleFocus, Checked: Options.FocusMode),
-            new TrayItem("Командная строка\tAlt+Пробел", () => Actions.Run("command")),
+            new TrayItem(TrayLabel("Командная строка", "command"), () => Actions.Run("command")),
+            new TrayItem(TrayLabel(_services.Pomodoro.IsRunning ? "Помодоро: пауза" : "Помодоро: старт", "pomodoro-toggle"), Actions.TogglePomodoro),
             new TrayItem(""),
             new TrayItem("Снимок области", () => Actions.Run("region")),
             new TrayItem("Текст с экрана", () => Actions.Run("ocr")),
@@ -170,8 +219,16 @@ public partial class IslandWindow
                     _ = CheckUpdatesFromTray();
             }),
             new TrayItem(""),
-            new TrayItem("Выход\tCtrl+Alt+Shift+Q", RequestExit)
+            new TrayItem(TrayLabel("Выход", "quit"), RequestExit)
         ];
+    }
+
+    /// <summary>Пункт меню трея с назначенным сочетанием справа.</summary>
+    private string TrayLabel(string title, string action)
+    {
+        return Options.Hotkeys.TryGetValue(action, out var combo) && !string.IsNullOrWhiteSpace(combo)
+            ? title + "\t" + Hotkeys.Format(combo)
+            : title;
     }
 
     private async Task CheckUpdatesFromTray()
@@ -202,19 +259,9 @@ public partial class IslandWindow
                 handled = true;
                 return IntPtr.Zero;
 
-            case WindowChrome.HotkeyMessage when wParam.ToInt32() == WindowChrome.ExitHotkeyId:
+            case WindowChrome.HotkeyMessage when _hotkeys.TryGetValue(wParam.ToInt32(), out var action):
                 handled = true;
-                RequestExit();
-                return IntPtr.Zero;
-
-            case WindowChrome.HotkeyMessage when wParam.ToInt32() == WindowChrome.CommandHotkeyId:
-                handled = true;
-                Actions.Run("command");
-                return IntPtr.Zero;
-
-            case WindowChrome.HotkeyMessage when wParam.ToInt32() is >= VolumeUpKey and <= VoiceKey:
-                handled = true;
-                RunQuickHotkey(wParam.ToInt32());
+                RunHotkey(action);
                 return IntPtr.Zero;
 
             case WindowChrome.ClipboardUpdateMessage:

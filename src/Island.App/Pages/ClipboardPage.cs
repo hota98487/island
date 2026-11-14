@@ -26,7 +26,7 @@ internal sealed class ClipboardPage : PageBase
         Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        var bar = Ui.Columns("*", "auto", "auto");
+        var bar = Ui.Columns("*", "auto", "auto", "auto");
         IslandInput.Attach(_search, panel.Window);
         _search.TextChanged += (_, _) => Reload();
         bar.Children.Add(_search.At(0, 0));
@@ -50,6 +50,7 @@ internal sealed class ClipboardPage : PageBase
             Services.Clips.Clear();
             Services.Notify("История очищена, закреплённое осталось", Icons.Delete, "info");
         }, "Очистить всё, кроме закреплённого", 32, 14).At(0, 2));
+        bar.Children.Add(Ui.IconButton(Icons.Snippet, () => Panel.Navigate("snippets"), "Шаблоны текста", 32, 14).At(0, 3));
         Root.Children.Add(bar.At(0, 0));
 
         // Действия ИИ для последнего скопированного текста.

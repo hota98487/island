@@ -14,8 +14,6 @@ public static class WindowChrome
     public const int HotkeyMessage = 0x0312;
     public const int ClipboardUpdateMessage = 0x031D;
     public const int CopyDataMessage = 0x004A;
-    public const int ExitHotkeyId = 1;
-    public const int CommandHotkeyId = 2;
 
     public const int ModControl = 0x0002;
     public const int ModAlt = 0x0001;
@@ -72,22 +70,6 @@ public static class WindowChrome
 
     /// <summary>Возвращает окно наверх стопки «поверх всех»: панель задач и другие оверлеи могут его перекрыть.</summary>
     public static void BringToTop(IntPtr hwnd) => FrameChanged(hwnd);
-
-    public static bool TryRegisterExitHotkey(IntPtr hwnd)
-    {
-        // Редкая связка, чтобы не отбирать обычные сочетания у других программ.
-        return NativeMethods.RegisterHotKey(
-            hwnd,
-            ExitHotkeyId,
-            NativeMethods.ModControl | NativeMethods.ModAlt | NativeMethods.ModShift,
-            NativeMethods.VkQ);
-    }
-
-    /// <summary>Alt+Пробел для командной панели. Ложь — сочетание уже занято другой программой.</summary>
-    public static bool TryRegisterCommandHotkey(IntPtr hwnd)
-    {
-        return NativeMethods.RegisterHotKey(hwnd, CommandHotkeyId, NativeMethods.ModAlt | 0x4000, 0x20);
-    }
 
     /// <summary>Глобальная горячая клавиша. Ложь — сочетание уже занято другой программой.</summary>
     /// <param name="repeat">Истина — удержание клавиши повторяет действие (громкость, яркость).</param>
@@ -180,12 +162,6 @@ public static class WindowChrome
 
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(IntPtr handle);
-
-    public static void UnregisterHotkeys(IntPtr hwnd)
-    {
-        NativeMethods.UnregisterHotKey(hwnd, ExitHotkeyId);
-        NativeMethods.UnregisterHotKey(hwnd, CommandHotkeyId);
-    }
 
     private static void FrameChanged(IntPtr hwnd)
     {

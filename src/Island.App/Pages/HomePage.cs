@@ -62,7 +62,7 @@ internal sealed class HomePage : IIslandPage
         var player = Ui.Rows("132", "10", "auto", "4", "auto");
 
         var top = Ui.Columns("132", "16", "*");
-        _cover.Background = new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E));
+        _cover.Background = Ui.Tile;
         _cover.Child = _coverIcon;
         top.Children.Add(_cover.At(0, 0));
         _lyrics.SeekRequested += time => _ = _services.SeekAsync(time);
@@ -173,7 +173,7 @@ internal sealed class HomePage : IIslandPage
             var image = Ui.Image(_coverBytes, 320);
             if (image is null)
             {
-                _cover.Background = new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E));
+                _cover.Background = Ui.Tile;
                 _coverIcon.Visibility = Visibility.Visible;
             }
             else
@@ -312,7 +312,7 @@ internal sealed class HomePage : IIslandPage
                 Width = 46,
                 Height = 46,
                 CornerRadius = new CornerRadius(15),
-                Background = new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E)),
+                Background = Ui.Tile,
                 Child = icon,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
@@ -351,7 +351,7 @@ internal sealed class HomePage : IIslandPage
             return;
 
         var recording = _services.Recorder.IsRecording;
-        tile.Plate.Background = recording ? Ui.Danger : new SolidColorBrush(Color.FromRgb(0x2C, 0x2C, 0x2E));
+        tile.Plate.Background = recording ? Ui.Danger : Ui.Tile;
         tile.Icon.Text = recording ? Icons.Stop : Icons.Record;
         tile.Label.Text = recording ? "Стоп " + Ui.Clock(_services.Recorder.Elapsed) : "Запись экрана";
     }

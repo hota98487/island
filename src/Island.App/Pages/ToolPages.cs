@@ -495,7 +495,7 @@ internal sealed class ControlPage : PageBase
             tiles.Children.Add(tile.View);
         Root.Children.Add(tiles.At(0, 0));
 
-        var sound = Ui.Columns("auto", "*", "auto");
+        var sound = Ui.Columns("auto", "*", "auto", "auto");
         sound.Margin = new Thickness(4, 16, 4, 4);
         _mute = Ui.IconButton(Icons.Volume, () =>
         {
@@ -508,6 +508,7 @@ internal sealed class ControlPage : PageBase
         percent.MinWidth = 38;
         percent.TextAlignment = TextAlignment.Right;
         sound.Children.Add(percent.At(0, 2));
+        sound.Children.Add(Ui.IconButton(Icons.Mixer, () => Panel.Navigate("mixer"), "Громкость каждой программы", 30, 14).Margin(6, 0, 0, 0).At(0, 3));
         _volume.ValueChanged += (_, args) =>
         {
             percent.Text = $"{args.NewValue:0%}";

@@ -68,7 +68,11 @@ public sealed class IslandActions
         new("focus", "Не беспокоить", Icons.Moon, "Остров молчит о фоновом и показывает только важное"),
         new("audio", "Аудиовыход", Icons.Speaker, "Переключить устройство вывода звука · Ctrl+Alt+A"),
         new("shots", "Снимки", Icons.Gallery, "История снимков и записей экрана"),
-        new("calendar", "Календарь", Icons.Calendar, "Месяц и ближайшие события")
+        new("calendar", "Календарь", Icons.Calendar, "Месяц и ближайшие события"),
+        new("mixer", "Микшер", Icons.Mixer, "Громкость каждой программы отдельно"),
+        new("snippets", "Шаблоны", Icons.Snippet, "Частые фразы, почты и адреса в один щелчок"),
+        new("pomodoro", "Помодоро", Icons.Focus, "Фокус 25 минут, потом перерыв"),
+        new("recent", "Недавние", Icons.History, "Последние документы, картинки и загрузки")
     ];
 
     public ToolInfo? Find(string id) => Catalog.FirstOrDefault(tool => tool.Id == id);
@@ -141,6 +145,12 @@ public sealed class IslandActions
                 break;
             case "calendar":
                 _window.OpenPinned("calendar");
+                break;
+            case "mixer":
+            case "snippets":
+            case "pomodoro":
+            case "recent":
+                _window.OpenPinned(id);
                 break;
         }
     }
@@ -245,6 +255,52 @@ public sealed class IslandActions
         _services.Volume.Invalidate();
         _services.Notify(new ToastInfo(device.Name, Icons.Speaker, "info", 2.2, Tag: "audio"));
     }
+
+    // ── Программы в полоске ──────────────────────────────────────────────────
+
+    public bool IsAppPinned(string shellId) => _services.Settings.Current.PinnedApps.Any(app => string.Equals(app.ShellId, shellId, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Закрепляет программу в нижней полоске панели или убирает её оттуда. Возвращает новое состояние.</summary>
+    public bool TogglePinnedApp(AppEntry entry)
+    {
+        var settings = _services.Settings.Current;
+        var existing = settings.PinnedApps.FirstOrDefault(app => string.Equals(app.ShellId, entry.ShellId, StringComparison.OrdinalIgnoreCase));
+        if (existing is not null)
+        {
+            settings.PinnedApps.Remove(existing);
+            _services.Settings.Save();
+            _services.Notify(new ToastInfo($"{entry.Name} убрана из полоски", Icons.Close, "info", 2.4, Tag: "pin-app"));
+            return false;
+        }
+
+        if (settings.PinnedApps.Count >= Core.Settings.IslandSettings.MaxPinnedApps)
+        {
+            _services.Notify(new ToastInfo($"В полоске уже {Core.Settings.IslandSettings.MaxPinnedApps} программ — уберите одну", Icons.Warning, "warn", 3, Tag: "pin-app"));
+            return false;
+        }
+
+        settings.PinnedApps.Add(new Core.Settings.PinnedApp { Name = entry.Name, ShellId = entry.ShellId, InAppsFolder = entry.InAppsFolder });
+        _services.Settings.Save();
+        _services.Notify(new ToastInfo($"{entry.Name} — в нижней полоске панели", Icons.Pin, "ok", 2.4, Tag: "pin-app"));
+        return true;
+    }
+
+    // ── Помодоро и горячие клавиши ───────────────────────────────────────────
+
+    /// <summary>Старт, пауза или продолжение помодоро — из горячей клавиши и трея.</summary>
+    public void TogglePomodoro()
+    {
+        var timer = _services.Pomodoro;
+        var now = DateTime.Now;
+        timer.Toggle(now);
+        var text = timer.IsPaused
+            ? $"Помодоро на паузе · {Core.Focus.Pomodoro.Format(timer.Remaining(now))}"
+            : $"{Core.Focus.Pomodoro.Describe(timer.Phase)} · {Core.Focus.Pomodoro.Format(timer.Remaining(now))}";
+        _services.Notify(new ToastInfo(text, Icons.Focus, "info", 2.4, () => _window.OpenPinned("pomodoro"), Tag: "pomodoro"));
+    }
+
+    /// <summary>Снимает глобальные сочетания, пока в настройках записывают новое.</summary>
+    public void SuspendHotkeys(bool suspended) => _window.SetHotkeysSuspended(suspended);
 
     // ── «Не беспокоить» ──────────────────────────────────────────────────────
 
@@ -494,6 +550,15 @@ public sealed class IslandActions
         var editor = new EditorWindow(_services, bitmap, Path.Combine(Path.GetTempPath(), "island-sample.png"));
         EditorView = editor;
         editor.Show();
+    }
+
+    public void ClearCommandHistory()
+    {
+        if (_palette is not null)
+            _palette.ClearHistory();
+        else
+            _services.Values.Remove("palette.history");
+        _services.Notify("История командной строки очищена", Icons.Delete, "info");
     }
 
     public void OpenCommandPalette(string? text = null)

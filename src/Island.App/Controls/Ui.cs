@@ -110,6 +110,13 @@ internal static class Icons
     public const string Stats = "";
     public const string Gallery = "";
     public const string Forward = "";
+    public const string Mixer = "";
+    public const string Focus = "";
+    public const string Snippet = "";
+    public const string Leaf = "";
+    public const string Theme = "";
+    public const string DockLeft = "";
+    public const string DockRight = "";
 
     /// <summary>Все значки с именами — для листа проверки шрифта.</summary>
     public static IEnumerable<(string Name, string Glyph)> All()
@@ -129,16 +136,152 @@ internal static class Ui
     public static readonly FontFamily DisplayFont = new("Segoe UI Variable Display, Segoe UI");
     public static readonly FontFamily MonoFont = new("Cascadia Mono, Consolas");
 
-    public static readonly SolidColorBrush Text = Frozen(0xF5, 0xF5, 0xF7);
-    public static readonly SolidColorBrush Muted = Frozen(0xA1, 0xA1, 0xA8);
-    public static readonly SolidColorBrush Faint = Frozen(0x6C, 0x6C, 0x72);
-    public static readonly SolidColorBrush Chip = Frozen(0xFF, 0xFF, 0xFF, 0x16);
-    public static readonly SolidColorBrush ChipHover = Frozen(0xFF, 0xFF, 0xFF, 0x26);
-    public static readonly SolidColorBrush Stroke = Frozen(0xFF, 0xFF, 0xFF, 0x1C);
-    public static readonly SolidColorBrush Danger = Frozen(0xFF, 0x45, 0x3A);
-    public static readonly SolidColorBrush Green = Frozen(0x30, 0xD1, 0x58);
-    public static readonly SolidColorBrush Orange = Frozen(0xFF, 0x9F, 0x0A);
-    public static readonly SolidColorBrush Field = Frozen(0x2C, 0x2C, 0x2E);
+    // ── Палитра темы ─────────────────────────────────────────────────────────
+    // Кисти не заморожены: при смене темы меняется их цвет, и все элементы, которые на них
+    // ссылаются, перекрашиваются сами. Поэтому создаются они на потоке интерфейса —
+    // App вызывает ApplyTheme до того, как появится первое окно.
+
+    public static readonly SolidColorBrush Text = Mutable(0xF5, 0xF5, 0xF7);
+    public static readonly SolidColorBrush Muted = Mutable(0xA1, 0xA1, 0xA8);
+    public static readonly SolidColorBrush Faint = Mutable(0x6C, 0x6C, 0x72);
+    public static readonly SolidColorBrush Chip = Mutable(0xFF, 0xFF, 0xFF, 0x16);
+    public static readonly SolidColorBrush ChipHover = Mutable(0xFF, 0xFF, 0xFF, 0x26);
+    public static readonly SolidColorBrush Stroke = Mutable(0xFF, 0xFF, 0xFF, 0x1C);
+    public static readonly SolidColorBrush Danger = Mutable(0xFF, 0x45, 0x3A);
+    public static readonly SolidColorBrush Green = Mutable(0x30, 0xD1, 0x58);
+    public static readonly SolidColorBrush Orange = Mutable(0xFF, 0x9F, 0x0A);
+    public static readonly SolidColorBrush Field = Mutable(0x2C, 0x2C, 0x2E);
+
+    /// <summary>Плашки без прозрачности: обложка, плитки инструментов.</summary>
+    public static readonly SolidColorBrush Tile = Mutable(0x2C, 0x2C, 0x2E);
+
+    /// <summary>Всплывающие поверхности: меню, подсказки, списки.</summary>
+    public static readonly SolidColorBrush Surface = Mutable(0x2C, 0x2C, 0x2E);
+
+    public static readonly SolidColorBrush SurfaceStroke = Mutable(0xFF, 0xFF, 0xFF, 0x34);
+
+    /// <summary>Уведомление внутри панели.</summary>
+    public static readonly SolidColorBrush ToastBack = Mutable(0x3A, 0x3A, 0x3C);
+
+    /// <summary>Лёгкая подложка капсулы вкладок и нижней полоски.</summary>
+    public static readonly SolidColorBrush Overlay = Mutable(0xFF, 0xFF, 0xFF, 0x12);
+
+    public static readonly SolidColorBrush OverlayStroke = Mutable(0xFF, 0xFF, 0xFF, 0x16);
+
+    /// <summary>Фон обычных окон: настройки, редактор.</summary>
+    public static readonly SolidColorBrush WindowBack = Mutable(0x1C, 0x1C, 0x1E);
+
+    /// <summary>Боковая колонка окна настроек.</summary>
+    public static readonly SolidColorBrush SideBack = Mutable(0x15, 0x15, 0x17);
+
+    /// <summary>Глубокие поверхности чата и блоков кода.</summary>
+    public static readonly SolidColorBrush Deep = Mutable(0x14, 0x14, 0x17);
+
+    /// <summary>Подложка подсказки «отпустите файл»: почти непрозрачный цвет панели.</summary>
+    public static readonly SolidColorBrush Shade = Mutable(0x1C, 0x1C, 0x1E, 0xEE);
+
+    /// <summary>Незаполненная часть ползунков и полос прогресса.</summary>
+    public static readonly SolidColorBrush Track = Mutable(0xFF, 0xFF, 0xFF, 0x38);
+
+    /// <summary>Облака и луна на значках погоды — на светлом фоне им нужно быть темнее.</summary>
+    public static readonly SolidColorBrush Cloud = Mutable(0xD1, 0xD1, 0xD6);
+
+    public static readonly SolidColorBrush DarkCloud = Mutable(0x9A, 0x9A, 0xA2);
+
+    public static readonly SolidColorBrush MoonFill = Mutable(0xE5, 0xE5, 0xEA);
+
+    /// <summary>Тонкий ободок вокруг белых глаз персонажа, чтобы они не терялись на светлой пилюле.</summary>
+    public static readonly SolidColorBrush EyeRim = Mutable(0x00, 0x00, 0x00, 0x00);
+
+    /// <summary>Сейчас действует светлая тема.</summary>
+    public static bool IsLight { get; private set; }
+
+    /// <summary>Тема сменилась — элементы, которые рисуют себя сами, перерисовываются.</summary>
+    public static event Action? ThemeChanged;
+
+    /// <summary>
+    /// Включает светлую или тёмную палитру: перекрашивает общие кисти и подменяет ресурсы,
+    /// на которые ссылаются стили (через DynamicResource).
+    /// </summary>
+    public static void ApplyTheme(bool light)
+    {
+        var changed = light != IsLight;
+        IsLight = light;
+
+        Set(Text, light ? 0x1C1C1E : 0xF5F5F7);
+        Set(Muted, light ? 0x5E5E63 : 0xA1A1A8);
+        Set(Faint, light ? 0x8E8E93 : 0x6C6C72);
+        Set(Chip, light ? 0x0F000000 : 0x16FFFFFF, alpha: true);
+        Set(ChipHover, light ? 0x1C000000 : 0x26FFFFFF, alpha: true);
+        Set(Stroke, light ? 0x1A000000 : 0x1CFFFFFF, alpha: true);
+        Set(Danger, light ? 0xFF3B30 : 0xFF453A);
+        Set(Green, light ? 0x28B24B : 0x30D158);
+        Set(Orange, light ? 0xF08A00 : 0xFF9F0A);
+        Set(Field, light ? 0xFFFFFF : 0x2C2C2E);
+        Set(Tile, light ? 0xE3E3E8 : 0x2C2C2E);
+        Set(Surface, light ? 0xFFFFFF : 0x2C2C2E);
+        Set(SurfaceStroke, light ? 0x22000000 : 0x34FFFFFF, alpha: true);
+        Set(ToastBack, light ? 0xFFFFFF : 0x3A3A3C);
+        Set(Overlay, light ? 0x0B000000 : 0x12FFFFFF, alpha: true);
+        Set(OverlayStroke, light ? 0x12000000 : 0x16FFFFFF, alpha: true);
+        Set(WindowBack, light ? 0xF2F2F7 : 0x1C1C1E);
+        Set(SideBack, light ? 0xE6E6EB : 0x151517);
+        Set(Deep, light ? 0xFFFFFF : 0x141417);
+        Set(Shade, light ? 0xEEF2F2F7 : 0xEE1C1C1E, alpha: true);
+        Set(Track, light ? 0x24000000 : 0x38FFFFFF, alpha: true);
+        Set(Cloud, light ? 0xA4A4AE : 0xD1D1D6);
+        Set(DarkCloud, light ? 0x76767E : 0x9A9AA2);
+        Set(MoonFill, light ? 0x9A9AA2 : 0xE5E5EA);
+        Set(EyeRim, light ? 0x40000000 : 0x00000000, alpha: true);
+
+        // Ресурсы для стилей из IslandTheme.xaml.
+        var resources = Application.Current.Resources;
+        resources["IslandText"] = Copy(Text);
+        resources["IslandMuted"] = Copy(Muted);
+        resources["IslandFaint"] = Copy(Faint);
+        resources["IslandChip"] = Copy(Chip);
+        resources["IslandChipHover"] = Copy(ChipHover);
+        resources["IslandStroke"] = Copy(Stroke);
+        resources["IslandField"] = Copy(Field);
+        resources["IslandWindow"] = Copy(WindowBack);
+        resources["IslandSurface"] = Copy(Surface);
+        resources["IslandSurfaceStroke"] = Copy(SurfaceStroke);
+        resources["IslandHoverSoft"] = FrozenBrush(light ? 0x0A000000u : 0x12FFFFFFu);
+        resources["IslandPressSoft"] = FrozenBrush(light ? 0x14000000u : 0x20FFFFFFu);
+        resources["IslandScrollBar"] = FrozenBrush(light ? 0x33000000u : 0x38FFFFFFu);
+        resources["IslandScrollBarHover"] = FrozenBrush(light ? 0x5C000000u : 0x66FFFFFFu);
+        resources["IslandSliderTrack"] = FrozenBrush(light ? 0x24000000u : 0x2EFFFFFFu);
+        resources["IslandSwitchOff"] = FrozenBrush(light ? 0xFFD1D1D6u : 0xFF39393Du);
+        resources["IslandKnobStroke"] = FrozenBrush(light ? 0x26000000u : 0x00000000u);
+
+        if (changed)
+            ThemeChanged?.Invoke();
+    }
+
+    private static void Set(SolidColorBrush brush, long value, bool alpha = false)
+    {
+        var color = alpha
+            ? Color.FromArgb((byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value)
+            : Color.FromRgb((byte)(value >> 16), (byte)(value >> 8), (byte)value);
+        if (brush.Color != color)
+            brush.Color = color;
+    }
+
+    private static SolidColorBrush Copy(SolidColorBrush source)
+    {
+        var brush = new SolidColorBrush(source.Color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static SolidColorBrush FrozenBrush(uint argb)
+    {
+        var brush = new SolidColorBrush(Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb));
+        brush.Freeze();
+        return brush;
+    }
+
+    private static SolidColorBrush Mutable(byte r, byte g, byte b, byte a = 255) => new(Color.FromArgb(a, r, g, b));
 
     /// <summary>Акцент из настроек. Кисть общая, поэтому смена цвета сразу видна везде.</summary>
     public static SolidColorBrush Accent => (SolidColorBrush)Application.Current.Resources["IslandAccent"];
@@ -212,18 +355,26 @@ internal static class Ui
     /// <summary>Плашка «значок + текст». Tag = "on" подсвечивает её акцентом, "flat" убирает фон.</summary>
     public static Button ChipButton(string? glyph, string text, Action click, string? tip = null)
     {
+        // Текст и значок берут цвет у кнопки: на выбранной (акцентной) плашке он белый в любой теме.
+        var button = new Button { Style = Style("IslandChipButton"), ToolTip = tip };
+        var follow = new System.Windows.Data.Binding(nameof(Control.Foreground)) { Source = button };
         var content = new StackPanel { Orientation = Orientation.Horizontal };
         if (glyph is not null)
         {
             var icon = Icon(glyph, 13);
             icon.Margin = new Thickness(0, 0, text.Length > 0 ? 6 : 0, 0);
+            icon.SetBinding(TextBlock.ForegroundProperty, follow);
             content.Children.Add(icon);
         }
 
         if (text.Length > 0)
-            content.Children.Add(Label(text, 12.5));
+        {
+            var label = Label(text, 12.5);
+            label.SetBinding(TextBlock.ForegroundProperty, follow);
+            content.Children.Add(label);
+        }
 
-        var button = new Button { Style = Style("IslandChipButton"), Content = content, ToolTip = tip };
+        button.Content = content;
         button.Click += (_, _) => click();
         return button;
     }
@@ -466,13 +617,6 @@ internal static class Ui
         element.Opacity = 0;
         element.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(milliseconds)) { EasingFunction = EaseOut });
         shift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(milliseconds)) { EasingFunction = EaseOut });
-    }
-
-    private static SolidColorBrush Frozen(byte r, byte g, byte b, byte a = 255)
-    {
-        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
-        brush.Freeze();
-        return brush;
     }
 
     private static T Freeze<T>(T value) where T : Freezable

@@ -17,6 +17,16 @@ public static class SystemStatusReader
         return new SystemSnapshot(now, hasBattery, percent, charging, ReadLayout(), ReadCapsLock());
     }
 
+    /// <summary>Работает ли компьютер от батареи и включена ли экономия заряда Windows.</summary>
+    public static (bool OnBattery, bool WindowsSaver) Power()
+    {
+        if (!NativeMethods.GetSystemPowerStatus(out var status))
+            return (false, false);
+
+        var hasBattery = (status.BatteryFlag & NoBattery) == 0 && status.BatteryLifePercent <= 100;
+        return (hasBattery && status.ACLineStatus == 0, status.SystemStatusFlag == 1);
+    }
+
     private static (bool HasBattery, int Percent, bool Charging) ReadBattery()
     {
         if (!NativeMethods.GetSystemPowerStatus(out var status))

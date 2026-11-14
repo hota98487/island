@@ -12,8 +12,33 @@ public sealed record AudioDevice(string Id, string Name, bool IsDefault);
 /// </summary>
 public static class AudioDevices
 {
+    /// <summary>Последняя ошибка чтения устройств — для самопроверки и подсказки в интерфейсе.</summary>
+    public static string? LastError { get; private set; }
+
+    /// <summary>
+    /// Обращения к звуку Windows идут по одному: два одновременных первых обращения из разных
+    /// потоков ломают друг другу привязку COM-интерфейсов (InvalidCastException).
+    /// </summary>
+    internal static readonly object Gate = new();
+
     public static IReadOnlyList<AudioDevice> Outputs()
     {
+        lock (Gate)
+        {
+            var list = ReadOutputs();
+            if (list.Count == 0 && LastError?.StartsWith(nameof(InvalidCastException), StringComparison.Ordinal) == true)
+            {
+                Thread.Sleep(60);
+                list = ReadOutputs();
+            }
+
+            return list;
+        }
+    }
+
+    private static List<AudioDevice> ReadOutputs()
+    {
+        LastError = null;
         var list = new List<AudioDevice>();
         try
         {
@@ -33,6 +58,7 @@ public static class AudioDevices
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException)
         {
+            LastError = ex.GetType().Name + ": " + ex.Message;
             System.Diagnostics.Debug.WriteLine(ex);
         }
 
@@ -41,6 +67,12 @@ public static class AudioDevices
 
     /// <summary>Делает устройство выводом по умолчанию для всех ролей (мультимедиа, связь, системные звуки).</summary>
     public static bool SetDefault(string deviceId)
+    {
+        lock (Gate)
+            return SetDefaultCore(deviceId);
+    }
+
+    private static bool SetDefaultCore(string deviceId)
     {
         try
         {

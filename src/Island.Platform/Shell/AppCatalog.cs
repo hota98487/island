@@ -22,6 +22,9 @@ public sealed class AppCatalog
 
     public bool IsLoaded { get; private set; }
 
+    /// <summary>Все найденные приложения по алфавиту.</summary>
+    public IReadOnlyList<AppEntry> All => _entries;
+
     /// <summary>Читает список в фоне. Поиск до окончания загрузки просто ничего не находит.</summary>
     public Task LoadAsync()
     {

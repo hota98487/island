@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Windows.Forms;
 using Island.Core.Commands;
+using Island.Core.Focus;
 using Island.Core.Geometry;
 using Island.Core.Licensing;
 using Island.Core.Lyrics;
@@ -94,6 +95,33 @@ internal static class Program
         Check("«2024» — запрос, не пример", CommandParser.Parse("2024").Kind == ParsedKind.Query);
         Check("«excel» — запрос", CommandParser.Parse("excel").Kind == ParsedKind.Query);
 
+        // Помодоро: работа → короткий перерыв → … → длинный перерыв после нужного числа раундов.
+        var pomodoro = new Pomodoro { Rounds = 2 };
+        var finished = new List<(PomodoroPhase, PomodoroPhase)>();
+        pomodoro.PhaseFinished += (done, next) => finished.Add((done, next));
+        pomodoro.Start(now);
+        Check("Помодоро: старт — работа 25 мин", pomodoro.Phase == PomodoroPhase.Work && pomodoro.Remaining(now) == TimeSpan.FromMinutes(25) && pomodoro.Current?.Subtitle == "25:00");
+        pomodoro.Pause(now.AddMinutes(10));
+        Check("Помодоро: пауза держит остаток", pomodoro.IsPaused && pomodoro.Remaining(now.AddHours(3)) == TimeSpan.FromMinutes(15));
+        pomodoro.Resume(now.AddMinutes(20));
+        pomodoro.Poll(now.AddMinutes(35));
+        Check("Помодоро: после работы — перерыв", pomodoro.Phase == PomodoroPhase.ShortBreak && pomodoro.Completed == 1 && finished.Count == 1);
+        pomodoro.Poll(now.AddMinutes(40));
+        pomodoro.Poll(now.AddMinutes(65));
+        Check("Помодоро: после 2 раундов — длинный перерыв", pomodoro.Phase == PomodoroPhase.LongBreak && pomodoro.Completed == 2 && pomodoro.Round == 2);
+        pomodoro.Skip(now.AddMinutes(66));
+        Check("Помодоро: пропуск перерыва — снова работа, раунд 1", pomodoro.Phase == PomodoroPhase.Work && pomodoro.Round == 1);
+        pomodoro.Stop(now.AddMinutes(67));
+        Check("Помодоро: сброс", pomodoro.Phase == PomodoroPhase.Idle && pomodoro.Current is null);
+
+        var expanded = SnippetStore.Expand("Сегодня {дата}, в {время}: {буфер}", "текст", new DateTime(2026, 11, 13, 9, 5, 0));
+        Check("Шаблон: подстановки", expanded == "Сегодня 13 ноября 2026, в 09:05: текст");
+
+        var sized = new IslandMotion();
+        sized.SetPillScale(1.16);
+        sized.Snap();
+        Check("Размер пилюли: большая выше обычной", sized.PillHeight > IslandMotion.DefaultPillHeight && Math.Abs(sized.Height - sized.PillHeight) < 0.01);
+
         var lyrics = LrcParser.Parse("[offset:0]\n[00:12.50]Первая\n[00:15.00][01:00.00]Припев\n[00:20.10]Третья <00:21.00>слово");
         Check("LRC: 4 строки по времени", lyrics is { Synced: true, Lines.Count: 4 } && lyrics.Lines[1].Text == "Припев" && lyrics.Lines[3].Time == TimeSpan.FromMinutes(1));
         Check("LRC: строка по позиции", lyrics.IndexAt(TimeSpan.FromSeconds(16)) == 1 && lyrics.IndexAt(TimeSpan.FromSeconds(5)) == -1 && lyrics.IndexAt(TimeSpan.FromSeconds(999)) == 3);
@@ -180,6 +208,15 @@ internal static class Program
             clips.Clear();
             Check("Буфер: очистка оставляет закреплённое", clips.Count() == 1);
 
+            var snippets = new SnippetStore(database);
+            var first = snippets.Save(null, "", "user@example.com");
+            var second = snippets.Save(null, "Адрес", "Москва, ул. Пример, 1");
+            snippets.MarkUsed(second);
+            Check("Шаблоны: сохранение и порядок по использованию", snippets.List().Count == 2 && snippets.List()[0].Id == second && snippets.List()[1].Title == "user@example.com");
+            Check("Шаблоны: поиск", snippets.List("москва").Count == 1);
+            snippets.Delete(first);
+            Check("Шаблоны: удаление", snippets.List().Count == 1);
+
             var shelf = new ShelfStore(database);
             var sample = Path.Combine(folder, "файл.txt");
             File.WriteAllText(sample, "x");
@@ -265,6 +302,20 @@ internal static class Program
         await smtc.StartAsync();
         await Task.Delay(1200);
         Console.WriteLine($"  ·  Системный медиасеанс: {(smtc.Current is null ? "нет" : $"есть, играет: {smtc.Current.IsPlaying}, обложка: {smtc.Current.Cover is not null}, длительность: {smtc.Current.Duration.TotalSeconds:0} с")}");
+
+        var apps = await Task.Run(AppVolumes.List);
+        if (AppVolumes.LastError is { } audioError)
+            Console.WriteLine("  ·  Ошибка микшера: " + audioError);
+        Console.WriteLine($"  ·  Звук программ: {(apps.Count == 0 ? "сессий нет" : string.Join(", ", apps.Select(app => $"{app.Name} {app.Volume:0%}{(app.Playing ? " ▶" : "")}")))}");
+        Check("Микшер: список звуковых сессий читается", apps.All(app => app.Volume is >= 0 and <= 1 && app.Name.Length > 0));
+
+        var recent = await RecentFiles.LoadAsync(20);
+        Console.WriteLine($"  ·  Недавние файлы: {recent.Count}, из них загрузок: {recent.Count(file => file.FromDownloads)}");
+        Check("Недавние файлы: только существующие файлы", recent.All(file => File.Exists(file.Path)));
+
+        var privacy = new Island.Platform.Privacy.PrivacyWatch();
+        privacy.Poll();
+        Console.WriteLine($"  ·  Микрофон: {(privacy.MicrophoneInUse ? string.Join(", ", privacy.MicrophoneApps.DefaultIfEmpty("занят")) : "свободен")}, камера: {(privacy.CameraInUse ? string.Join(", ", privacy.CameraApps.DefaultIfEmpty("занята")) : "свободна")}");
 
         var aimp = new AimpSource();
         aimp.Poll();

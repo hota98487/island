@@ -116,8 +116,8 @@ internal sealed class ChatPage : PageBase
         var switcherCapsule = new Border
         {
             Child = switcherRow,
-            Background = new SolidColorBrush(Color.FromArgb(0x14, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x1E, 255, 255, 255)),
+            Background = Ui.Overlay,
+            BorderBrush = Ui.OverlayStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(3, 2, 3, 2),
@@ -165,7 +165,7 @@ internal sealed class ChatPage : PageBase
         {
             var control = new WebView2CompositionControl
             {
-                DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 20, 20, 23),
+                DefaultBackgroundColor = Ui.IsLight ? System.Drawing.Color.FromArgb(255, 255, 255, 255) : System.Drawing.Color.FromArgb(255, 20, 20, 23),
                 Focusable = true,
                 Visibility = Visibility.Hidden
             };
@@ -190,8 +190,8 @@ internal sealed class ChatPage : PageBase
         _webFrame = new Border
         {
             Child = _webStage,
-            Background = new SolidColorBrush(Color.FromRgb(0x14, 0x14, 0x17)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 255, 255, 255)),
+            Background = Ui.Deep,
+            BorderBrush = Ui.OverlayStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(16),
             Margin = new Thickness(0, 6, 0, 0)
@@ -228,8 +228,8 @@ internal sealed class ChatPage : PageBase
         var quickCard = new Border
         {
             Child = quickRow,
-            Background = new SolidColorBrush(Color.FromArgb(0x14, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x1C, 255, 255, 255)),
+            Background = Ui.Overlay,
+            BorderBrush = Ui.OverlayStroke,
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(14),
             Height = QuickBarHeight,
@@ -244,7 +244,7 @@ internal sealed class ChatPage : PageBase
             Width = 42,
             Height = 4,
             CornerRadius = new CornerRadius(2),
-            Background = new SolidColorBrush(Color.FromArgb(0x38, 255, 255, 255)),
+            Background = Ui.Track,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -255,11 +255,11 @@ internal sealed class ChatPage : PageBase
             Cursor = Cursors.SizeNS,
             ToolTip = "Потяните, чтобы изменить высоту чата (двойной клик — авто-рост)"
         };
-        _gripBar.MouseEnter += (_, _) => pill.Background = new SolidColorBrush(Color.FromArgb(0x78, 255, 255, 255));
+        _gripBar.MouseEnter += (_, _) => pill.Background = Ui.Faint;
         _gripBar.MouseLeave += (_, _) =>
         {
             if (!_draggingGrip)
-                pill.Background = new SolidColorBrush(Color.FromArgb(0x38, 255, 255, 255));
+                pill.Background = Ui.Track;
         };
         _gripBar.MouseLeftButtonDown += OnGripDown;
         _gripBar.MouseMove += OnGripMove;
@@ -295,8 +295,29 @@ internal sealed class ChatPage : PageBase
         RecalculateHeight();
     }
 
+    /// <summary>Сайтам чата сообщается тема острова — Gemini и DeepSeek перекрашиваются вслед за ней.</summary>
+    private static void ApplyColorScheme(Microsoft.Web.WebView2.Core.CoreWebView2 core)
+    {
+        try
+        {
+            core.Profile.PreferredColorScheme = Ui.IsLight
+                ? Microsoft.Web.WebView2.Core.CoreWebView2PreferredColorScheme.Light
+                : Microsoft.Web.WebView2.Core.CoreWebView2PreferredColorScheme.Dark;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or NotImplementedException)
+        {
+        }
+    }
+
     public override void ApplySettings()
     {
+        foreach (var slot in _slots.Values)
+        {
+            slot.Control.DefaultBackgroundColor = Ui.IsLight ? System.Drawing.Color.FromArgb(255, 255, 255, 255) : System.Drawing.Color.FromArgb(255, 20, 20, 23);
+            if (slot.Control.CoreWebView2 is { } core)
+                ApplyColorScheme(core);
+        }
+
         var preferred = Services.Settings.Current.ChatService is "deepseek" ? "deepseek" : "gemini";
         if (preferred != _activeId && !_slots[_activeId].Initialized)
             SelectService(preferred, userAction: false);
@@ -475,6 +496,7 @@ internal sealed class ChatPage : PageBase
                 return;
 
             core.Settings.IsStatusBarEnabled = false;
+            ApplyColorScheme(core);
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsZoomControlEnabled = true;
@@ -850,7 +872,7 @@ internal sealed class ChatPage : PageBase
         return new Border
         {
             Child = stack,
-            Background = new SolidColorBrush(Color.FromRgb(0x14, 0x14, 0x17)),
+            Background = Ui.Deep,
             Visibility = Visibility.Collapsed
         };
     }
@@ -882,7 +904,7 @@ internal sealed class ChatPage : PageBase
         return new Border
         {
             Child = stack,
-            Background = new SolidColorBrush(Color.FromRgb(0x14, 0x14, 0x17)),
+            Background = Ui.Deep,
             Visibility = Visibility.Collapsed
         };
     }
@@ -926,11 +948,11 @@ internal sealed class ChatPage : PageBase
         var accent = new SolidColorBrush(spec.Accent);
 
         var layout = Ui.Rows("42", "*");
-        layout.Background = new SolidColorBrush(Color.FromRgb(0x15, 0x16, 0x1A));
+        layout.Background = Ui.Deep;
 
         // Имитация шапки встроенного веб-приложения для превью
         var webTop = Ui.Columns("auto", "*", "auto");
-        webTop.Background = new SolidColorBrush(Color.FromRgb(0x1A, 0x1B, 0x20));
+        webTop.Background = Ui.Tile;
         var brand = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(16, 0, 0, 0) };
         brand.Children.Add(Ui.Icon(spec.Glyph, 14, accent).Margin(0, 0, 8, 0));
         brand.Children.Add(Ui.Label(spec.FullTitle, 13, weight: FontWeights.SemiBold));
@@ -985,7 +1007,7 @@ internal sealed class ChatPage : PageBase
                 text => Services.CopyText(text)));
         }
 
-        feed.Children.Add(Ui.Card(replyCard, 15, new Thickness(16, 12, 16, 12), new SolidColorBrush(Color.FromArgb(0x10, 255, 255, 255))));
+        feed.Children.Add(Ui.Card(replyCard, 15, new Thickness(16, 12, 16, 12), Ui.Overlay));
         layout.Children.Add(Ui.Scroll(feed).At(1, 0));
         _demoStage.Children.Add(layout);
     }

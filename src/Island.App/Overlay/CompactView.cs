@@ -291,6 +291,8 @@ internal sealed class CompactView : Grid
             ActivityKind.Timer or ActivityKind.Reminder => (Icons.Timer, (Brush)Ui.Orange),
             ActivityKind.Download => (Icons.Download, Ui.Accent),
             ActivityKind.Update => (Icons.Update, Ui.Accent),
+            ActivityKind.Pomodoro => (Icons.Focus, Ui.Danger),
+            ActivityKind.Break => (Icons.Focus, Ui.Green),
             _ => (Icons.Info, Ui.Text)
         };
         _activityTitle.Text = activity.Title;

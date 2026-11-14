@@ -5,6 +5,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Island.App.Controls;
 using Island.Core.Activities;
+using Island.Core.Focus;
 using Island.Core.Media;
 using Island.Core.Settings;
 using Island.Core.State;
@@ -72,6 +73,7 @@ public sealed class IslandServices : IDisposable
         Values = new KeyValueStore(Database);
         Clips = new ClipboardStore(Database) { Limit = settings.Current.ClipboardLimit };
         Notes = new NoteStore(Database);
+        Snippets = new SnippetStore(Database);
         Reminders = new ReminderStore(Database);
         Shelf = new ShelfStore(Database);
         Lyrics = new LyricsService(Database);
@@ -92,6 +94,17 @@ public sealed class IslandServices : IDisposable
         Steam = new SteamWatcher();
         Torrents = new TorrentWatcher { Address = settings.Current.TorrentAddress };
         Widgets = new WidgetData();
+        Pomodoro = new Pomodoro
+        {
+            Durations = phase => TimeSpan.FromMinutes(phase switch
+            {
+                PomodoroPhase.Work => Settings.Current.PomodoroWork,
+                PomodoroPhase.ShortBreak => Settings.Current.PomodoroShortBreak,
+                PomodoroPhase.LongBreak => Settings.Current.PomodoroLongBreak,
+                _ => 0
+            }),
+            Rounds = settings.Current.PomodoroRounds
+        };
         _calendarFeeds = settings.Current.CalendarFeeds;
 
         Hub = new ActivityHub();
@@ -101,12 +114,33 @@ public sealed class IslandServices : IDisposable
         Hub.Add(Torrents);
         Hub.Add(Reminders);
         Hub.Add(Recorder);
+        Hub.Add(Pomodoro);
         State = new IslandStateController();
 
         Reminders.Due += entry =>
         {
-            System.Media.SystemSounds.Exclamation.Play();
+            Chime("alert");
             Notify(new ToastInfo(entry.Text, Icons.Bell, "warn", 9));
+        };
+
+        // Какая программа включила микрофон или камеру. Первые секунды после запуска молчим:
+        // иначе уже работающие программы «включились» бы все разом.
+        Privacy.Started += (app, microphone) =>
+        {
+            if (!Settings.Current.MicAppNames || Demo || App.Offscreen || _pollCount < 4)
+                return;
+
+            Notify(new ToastInfo($"{(microphone ? "Микрофон" : "Камера")}: {app}", microphone ? Icons.Microphone : Icons.Camera, "warn", 3.6, Tag: "privacy"));
+        };
+
+        Pomodoro.PhaseFinished += (finished, next) =>
+        {
+            Chime(next == PomodoroPhase.Work ? "alert" : "success");
+            var minutes = (int)Math.Round(Pomodoro.Length.TotalMinutes);
+            var text = finished == PomodoroPhase.Work
+                ? $"Фокус завершён — {Core.Focus.Pomodoro.Describe(next).ToLowerInvariant()} {minutes} мин"
+                : $"Перерыв окончен — снова фокус на {minutes} мин";
+            Notify(new ToastInfo(text, Icons.Focus, finished == PomodoroPhase.Work ? "ok" : "info", 6, PomodoroClicked));
         };
 
         SystemNotifications.Received += toast =>
@@ -135,6 +169,7 @@ public sealed class IslandServices : IDisposable
     public KeyValueStore Values { get; }
     public ClipboardStore Clips { get; }
     public NoteStore Notes { get; }
+    public SnippetStore Snippets { get; }
     public ReminderStore Reminders { get; }
     public ShelfStore Shelf { get; }
     public LyricsService Lyrics { get; }
@@ -155,6 +190,10 @@ public sealed class IslandServices : IDisposable
     public SteamWatcher Steam { get; }
     public TorrentWatcher Torrents { get; }
     public WidgetData Widgets { get; }
+    public Pomodoro Pomodoro { get; }
+
+    /// <summary>Что сделать по щелчку на уведомлении помодоро — окно открывает страницу таймера.</summary>
+    public Action? PomodoroClicked { get; set; }
     public ActivityHub Hub { get; }
     public IslandStateController State { get; }
 
@@ -185,6 +224,11 @@ public sealed class IslandServices : IDisposable
 
     /// <summary>Истина — этот экземпляр проверочный: у него своя папка данных, общие настройки Windows он не трогает.</summary>
     public static bool Isolated { get; } = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ISLAND_DATA_DIR"));
+
+    /// <summary>Режим энергосбережения: остров реже рисует кадры и не колышет кромку без дела.</summary>
+    public bool PowerSaving { get; private set; }
+
+    public event Action? PowerSavingChanged;
 
     /// <summary>Скачанное обновление ждёт перезапуска.</summary>
     public bool UpdateReady => _pendingUpdate is not null;
@@ -349,6 +393,30 @@ public sealed class IslandServices : IDisposable
         TextPaster.SendPasteSoon();
     }
 
+    /// <summary>Вставляет текст в окно, которое было активным до острова (шаблоны текста).</summary>
+    public void PasteText(string text, IntPtr target)
+    {
+        if (!CopyText(text, remember: false))
+            return;
+
+        if (target != IntPtr.Zero)
+            ForegroundTracker.Activate(target);
+        TextPaster.SendPasteSoon();
+    }
+
+    /// <summary>Текст из буфера обмена или null, если буфер занят или там не текст.</summary>
+    public static string? ClipboardText()
+    {
+        try
+        {
+            return Clipboard.ContainsText() ? Clipboard.GetText() : null;
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            return null;
+        }
+    }
+
     private bool WithClipboard(Action write, bool remember)
     {
         _suppressClipboard = !remember;
@@ -503,6 +571,7 @@ public sealed class IslandServices : IDisposable
         _pollCount++;
         Media.Poll();
         Reminders.Poll();
+        Pomodoro.Poll(DateTime.Now);
         Recorder.Poll();
         if (_pollCount % 2 == 0)
         {
@@ -517,6 +586,12 @@ public sealed class IslandServices : IDisposable
 
         if (_pollCount % 30 == 3)
             AnnounceEvents();
+
+        if (_pollCount % 5 == 2)
+            UpdatePowerSaving();
+
+        if (_pollCount % 3 == 0)
+            WatchWindowsTheme();
 
         if (_pollCount % 5 == 1 && !_vpnBusy)
         {
@@ -569,8 +644,68 @@ public sealed class IslandServices : IDisposable
             return;
 
         var minutes = Math.Max(1, (int)Math.Round((next.Start - now).TotalMinutes));
-        System.Media.SystemSounds.Asterisk.Play();
+        Chime("alert");
         Notify(new ToastInfo($"Через {minutes} мин: {next.Title}", Icons.Calendar, "warn", 8));
+    }
+
+    /// <summary>Звук события: alert — таймер и напоминание, success — готово, toast — уведомление.</summary>
+    public void Chime(string kind)
+    {
+        if (App.Offscreen || Demo)
+            return;
+
+        var settings = Settings.Current;
+        if (settings.UiSounds)
+        {
+            UiSounds.Play(kind, settings.SoundVolume);
+            return;
+        }
+
+        // Звуки интерфейса выключены, но о таймере и конце помодоро всё равно нужно сказать.
+        if (kind == "alert")
+            System.Media.SystemSounds.Exclamation.Play();
+        else if (kind == "success")
+            System.Media.SystemSounds.Asterisk.Play();
+    }
+
+    /// <summary>Тема Windows сменилась, а остров настроен «как в Windows».</summary>
+    public event Action? ThemeChanged;
+
+    private bool? _windowsDark;
+
+    private void WatchWindowsTheme()
+    {
+        if (Settings.Current.Theme != "system")
+        {
+            _windowsDark = null;
+            return;
+        }
+
+        var dark = Platform.Personalization.ThemeSwitch.IsDark();
+        if (_windowsDark is { } before && before != dark)
+            ThemeChanged?.Invoke();
+        _windowsDark = dark;
+    }
+
+    /// <summary>
+    /// Энергосбережение: «auto» — пока ноутбук от батареи или в Windows включена экономия заряда,
+    /// «on» — всегда, «off» — никогда.
+    /// </summary>
+    public void UpdatePowerSaving()
+    {
+        var mode = Settings.Current.PowerSaver;
+        var (battery, saver) = SystemStatusReader.Power();
+        var saving = mode == "on" || (mode == "auto" && (battery || saver));
+        if (saving == PowerSaving)
+            return;
+
+        PowerSaving = saving;
+        PowerSavingChanged?.Invoke();
+        if (_pollCount > 3 && mode == "auto")
+        {
+            Notify(new ToastInfo(saving ? "Энергосбережение: анимации упрощены, пока ноутбук от батареи" : "Питание от сети — анимации снова полные",
+                Icons.Leaf, "info", 3.2, Tag: "power", Ambient: true));
+        }
     }
 
     private void SlowPoll()
@@ -587,6 +722,8 @@ public sealed class IslandServices : IDisposable
         Clips.Limit = Settings.Current.ClipboardLimit;
         Media.OnlineCovers = Settings.Current.OnlineCovers;
         Torrents.Address = Settings.Current.TorrentAddress;
+        Pomodoro.Rounds = Settings.Current.PomodoroRounds;
+        UpdatePowerSaving();
         if (_calendarFeeds != Settings.Current.CalendarFeeds)
         {
             _calendarFeeds = Settings.Current.CalendarFeeds;
