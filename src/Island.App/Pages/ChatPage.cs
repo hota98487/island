@@ -5,10 +5,10 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using System.Windows.Threading;
 using Island.App.Controls;
 using Island.App.Host;
 using Island.App.Overlay;
-using Island.Core.Licensing;
 using Island.Core.Settings;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -167,7 +167,9 @@ internal sealed class ChatPage : PageBase
             {
                 DefaultBackgroundColor = Ui.IsLight ? System.Drawing.Color.FromArgb(255, 255, 255, 255) : System.Drawing.Color.FromArgb(255, 20, 20, 23),
                 Focusable = true,
-                Visibility = Visibility.Hidden
+                Visibility = Visibility.Hidden,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true
             };
 
             var slot = new SessionSlot(spec, control);
@@ -176,7 +178,6 @@ internal sealed class ChatPage : PageBase
                 if (!control.IsKeyboardFocusWithin || !Panel.Window.IsActive)
                     Panel.Window.BeginTextInput(control);
             };
-
             _slots[spec.Id] = slot;
             _webStage.Children.Add(control);
         }
@@ -275,14 +276,68 @@ internal sealed class ChatPage : PageBase
 
     internal FrameworkElement InputBox => _quickInput;
 
+    private DispatcherTimer? _sleep;
+
+    /// <summary>
+    /// Чат скрыт: встроенным веб-приложениям сразу разрешается отдать память системе, а через
+    /// пять минут они засыпают, как вкладки в браузере. Ответ, который ещё печатается, успеет
+    /// дописаться; при следующем показе всё просыпается само.
+    /// </summary>
+    protected override void Hidden()
+    {
+        SetWebMemory(Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Low);
+        _sleep ??= new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+        _sleep.Tick -= OnSleep;
+        _sleep.Tick += OnSleep;
+        _sleep.Stop();
+        _sleep.Start();
+    }
+
+    private async void OnSleep(object? sender, EventArgs e)
+    {
+        _sleep?.Stop();
+        if (IsShown)
+            return;
+
+        foreach (var slot in _slots.Values)
+        {
+            try
+            {
+                if (slot.Control.CoreWebView2 is { IsSuspended: false } core)
+                    await core.TrySuspendAsync();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or ObjectDisposedException)
+            {
+                // Приложение ещё на экране или уже закрыто — засыпать нечему.
+            }
+        }
+    }
+
+    private void SetWebMemory(Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel level)
+    {
+        foreach (var slot in _slots.Values)
+        {
+            try
+            {
+                if (slot.Control.CoreWebView2 is not { } core)
+                    continue;
+
+                if (level == Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Normal && slot.Spec.Id != _activeId)
+                    continue;
+                if (level == Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Normal && core.IsSuspended)
+                    core.Resume();
+                core.MemoryUsageTargetLevel = level;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or ObjectDisposedException)
+            {
+            }
+        }
+    }
+
     protected override void Shown()
     {
-        if (!Services.License.Allows(ProFeature.AiChat))
-        {
-            ShowPaywallState();
-            RecalculateHeight();
-            return;
-        }
+        _sleep?.Stop();
+        SetWebMemory(Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Normal);
 
         if (_demoMode || Services.Demo)
         {
@@ -395,6 +450,9 @@ internal sealed class ChatPage : PageBase
         }
 
         UpdateTabsVisual();
+        SetWebMemory(CoreWebView2MemoryUsageTargetLevel.Low);
+        if (IsShown)
+            SetWebMemory(CoreWebView2MemoryUsageTargetLevel.Normal);
 
         if (_demoMode || Services.Demo)
         {
@@ -451,11 +509,6 @@ internal sealed class ChatPage : PageBase
 
         if (!slot.Initializing)
             await InitializeSlotAsync(slot, env);
-
-        // Тихо прогреваем второй чат в фоне, чтобы переключение было мгновенным.
-        var other = _slots.Values.FirstOrDefault(item => item.Spec.Id != _activeId);
-        if (other is { Initialized: false, Initializing: false })
-            _ = InitializeSlotAsync(other, env);
     }
 
     private Task<CoreWebView2Environment?> GetEnvironmentAsync()
@@ -473,8 +526,7 @@ internal sealed class ChatPage : PageBase
 
             var userDataFolder = System.IO.Path.Combine(AppPaths.Data, "webview2");
             Directory.CreateDirectory(userDataFolder);
-            var options = new CoreWebView2EnvironmentOptions("--disable-features=msSmartScreenProtection");
-            _environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
+            _environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
             return _environment;
         }
         catch (Exception ex)
@@ -503,8 +555,15 @@ internal sealed class ChatPage : PageBase
 
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript);
 
-            core.NavigationStarting += (_, _) =>
+            core.NavigationStarting += (_, args) =>
             {
+                if (args.IsUserInitiated && IsExternalLink(slot, args.Uri))
+                {
+                    args.Cancel = true;
+                    IslandActions.OpenExternal(args.Uri);
+                    return;
+                }
+
                 slot.Loading = true;
                 if (slot.Spec.Id == _activeId)
                     UpdateNavigationButtons();
@@ -610,14 +669,41 @@ internal sealed class ChatPage : PageBase
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed))
             return false;
 
-        var host = parsed.Host.ToLowerInvariant();
-        return host.Contains("accounts.google.")
-               || host.Contains("gemini.google.")
-               || host.Contains("deepseek.com")
-               || host.Contains("appleid.apple.com")
-               || host.Contains("login.microsoftonline.com")
-               || host.Contains("github.com") && parsed.AbsolutePath.Contains("login", StringComparison.OrdinalIgnoreCase);
+        var host = parsed.Host;
+        return IsHostUnder(host, "accounts.google.com")
+               || IsHostUnder(host, "gemini.google.com")
+               || IsHostUnder(host, "deepseek.com")
+               || IsHostUnder(host, "appleid.apple.com")
+               || IsHostUnder(host, "login.microsoftonline.com")
+               || IsHostUnder(host, "github.com") && parsed.AbsolutePath.Contains("login", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static bool IsExternalLink(SessionSlot slot, string? uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri) || uri.Equals("about:blank", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed)
+            || parsed.Scheme is not ("http" or "https"))
+            return false;
+
+        var host = parsed.Host;
+        if (Uri.TryCreate(slot.Spec.Url, UriKind.Absolute, out var baseUri) && IsHostUnder(host, baseUri.Host))
+            return false;
+
+        return !(IsHostUnder(host, "accounts.google.com")
+                 || IsHostUnder(host, "google.com") && parsed.AbsolutePath.StartsWith("/accounts", StringComparison.OrdinalIgnoreCase)
+                 || IsHostUnder(host, "googleusercontent.com")
+                 || IsHostUnder(host, "gemini.google.com")
+                 || IsHostUnder(host, "deepseek.com")
+                 || IsHostUnder(host, "appleid.apple.com")
+                 || IsHostUnder(host, "login.microsoftonline.com")
+                 || IsHostUnder(host, "github.com"));
+    }
+
+    private static bool IsHostUnder(string host, string domain) =>
+        host.Equals(domain, StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
 
     // ── Авто-рост высоты чата по метрикам переписки ─────────────────────────
 
@@ -907,31 +993,6 @@ internal sealed class ChatPage : PageBase
             Background = Ui.Deep,
             Visibility = Visibility.Collapsed
         };
-    }
-
-    private void ShowPaywallState()
-    {
-        foreach (var slot in _slots.Values)
-            slot.Control.Visibility = Visibility.Hidden;
-        _loadingOverlay.Visibility = Visibility.Collapsed;
-        _fallbackOverlay.Visibility = Visibility.Collapsed;
-
-        _demoStage.Children.Clear();
-        var card = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 420 };
-        card.Children.Add(Ui.Icon(Icons.Lock, 28, Ui.Orange));
-        var title = Ui.Label("Встроенный чат Gemini и DeepSeek — в Pro", 15, weight: FontWeights.SemiBold);
-        title.HorizontalAlignment = HorizontalAlignment.Center;
-        card.Children.Add(title.Margin(0, 10, 0, 6));
-        var sub = Ui.Wrapped("Первые 14 дней все функции были открыты. Введите лицензионный ключ, чтобы продолжить пользоваться чатом прямо в острове.", 12.5, Ui.Muted);
-        sub.TextAlignment = TextAlignment.Center;
-        card.Children.Add(sub);
-        var unlock = Ui.ChipButton(Icons.Key, "Ввести ключ Pro", () => Panel.Actions.OpenSettings("license"));
-        unlock.Tag = "on";
-        unlock.HorizontalAlignment = HorizontalAlignment.Center;
-        card.Children.Add(unlock.Margin(0, 14, 0, 0));
-
-        _demoStage.Children.Add(card);
-        _demoStage.Visibility = Visibility.Visible;
     }
 
     private void AppendDemoTurn(string prompt)

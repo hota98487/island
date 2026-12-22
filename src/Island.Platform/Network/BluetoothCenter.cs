@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
@@ -16,12 +17,12 @@ public static class BluetoothCenter
     {
         try
         {
-            var radio = await FindAsync();
+            var radio = await FindAsync().ConfigureAwait(false);
             return radio is null ? null : radio.State == RadioState.On;
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
             return null;
         }
     }
@@ -30,22 +31,22 @@ public static class BluetoothCenter
     {
         try
         {
-            var radio = await FindAsync();
+            var radio = await FindAsync().ConfigureAwait(false);
             if (radio is null)
                 return false;
             return await radio.SetStateAsync(on ? RadioState.On : RadioState.Off) == RadioAccessStatus.Allowed;
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
             return false;
         }
     }
 
-    /// <summary>Сопряжённые устройства: подключённые идут первыми.</summary>
+    /// <summary>Сопряжённые устройства (дедуплицированы по идентификатору): подключённые идут первыми.</summary>
     public static async Task<IReadOnlyList<BluetoothDeviceInfo>> DevicesAsync()
     {
-        var found = new Dictionary<string, bool>(StringComparer.CurrentCultureIgnoreCase);
+        var found = new Dictionary<string, (string Name, bool Connected)>(StringComparer.OrdinalIgnoreCase);
         foreach (var selector in new[] { BluetoothDevice.GetDeviceSelectorFromPairingState(true), BluetoothLEDevice.GetDeviceSelectorFromPairingState(true) })
         {
             try
@@ -56,18 +57,22 @@ public static class BluetoothCenter
                     if (string.IsNullOrWhiteSpace(device.Name))
                         continue;
 
+                    var id = string.IsNullOrWhiteSpace(device.Id) ? device.Name : device.Id;
                     var connected = device.Properties.TryGetValue(ConnectedProperty, out var value) && value is true;
-                    found[device.Name] = found.TryGetValue(device.Name, out var known) ? known || connected : connected;
+                    if (found.TryGetValue(id, out var known))
+                        found[id] = (known.Name, known.Connected || connected);
+                    else
+                        found[id] = (device.Name.Trim(), connected);
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine(ex);
+                Debug.WriteLine(ex);
             }
         }
 
-        return found
-            .Select(pair => new BluetoothDeviceInfo(pair.Key, pair.Value))
+        return found.Values
+            .Select(item => new BluetoothDeviceInfo(item.Name, item.Connected))
             .OrderByDescending(device => device.Connected)
             .ThenBy(device => device.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
@@ -75,6 +80,10 @@ public static class BluetoothCenter
 
     private static async Task<Radio?> FindAsync()
     {
+        var access = await Radio.RequestAccessAsync();
+        if (access != RadioAccessStatus.Allowed)
+            return null;
+
         var radios = await Radio.GetRadiosAsync();
         return radios.FirstOrDefault(radio => radio.Kind == RadioKind.Bluetooth);
     }

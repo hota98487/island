@@ -1,24 +1,22 @@
 using System.Net.Http;
 using Island.Core.Calendar;
+using Island.Platform.Network;
+using Island.Platform.Notifications;
 using Windows.ApplicationModel.Appointments;
 
 namespace Island.Platform.Calendar;
 
 /// <summary>
-/// События календаря из двух источников: подписки iCal (адрес .ics — его дают Google, Outlook,
-/// Яндекс) и календаря Windows. Календарь Windows доступен не всякой программе: если система
-/// отказала, источник тихо отключается.
+/// События календаря из двух источников: подписки iCal по HTTPS (.ics — Google, Outlook, Яндекс)
+/// и календаря Windows (только если приложение запущено в MSIX-пакете).
 /// </summary>
 public sealed class CalendarService
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
-    private bool _windowsUnavailable;
-    private int _busy;
+    private const int MaxFeedBytes = 10 * 1024 * 1024;
+    private static readonly TimeSpan FeedTimeout = TimeSpan.FromSeconds(15);
 
-    public CalendarService()
-    {
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Island-Calendar/1.0");
-    }
+    private bool _windowsUnavailable = !SystemNotificationWatch.HasPackageIdentity();
+    private int _busy;
 
     /// <summary>События от начала прошлого месяца на три месяца вперёд, по времени.</summary>
     public IReadOnlyList<CalendarEvent> Events { get; private set; } = [];
@@ -26,7 +24,7 @@ public sealed class CalendarService
     public DateTime Loaded { get; private set; }
 
     /// <summary>
-    /// Истина — Windows отказала в доступе к своему календарю (так бывает у программ вне Microsoft Store).
+    /// Истина — Windows отказала в доступе к своему календарю (так бывает у программ вне Microsoft Store / MSIX).
     /// Тогда события приходят только из подписок iCal, и об этом стоит сказать пользователю.
     /// </summary>
     public bool WindowsUnavailable => _windowsUnavailable;
@@ -47,8 +45,8 @@ public sealed class CalendarService
         return null;
     }
 
-    /// <param name="feeds">Адреса подписок iCal через пробел, запятую или перевод строки.</param>
-    public async Task RefreshAsync(string? feeds)
+    /// <param name="feeds">Адреса подписок iCal (только https:// или webcal://) через пробел, запятую или перевод строки.</param>
+    public async Task RefreshAsync(string? feeds, CancellationToken cancel = default)
     {
         if (Interlocked.Exchange(ref _busy, 1) == 1)
             return;
@@ -64,7 +62,7 @@ public sealed class CalendarService
             foreach (var feed in (feeds ?? "").Split([' ', ',', ';', '\n', '\r', '\t'], StringSplitOptions.RemoveEmptyEntries))
             {
                 var url = feed.StartsWith("webcal://", StringComparison.OrdinalIgnoreCase) ? "https://" + feed[9..] : feed;
-                if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 {
                     error = "Адрес календаря должен начинаться с https://";
                     continue;
@@ -72,10 +70,14 @@ public sealed class CalendarService
 
                 try
                 {
-                    var text = await _http.GetStringAsync(url);
-                    all.AddRange(await Task.Run(() => Ics.Parse(text, from, to, "Календарь")));
+                    var text = await PlatformHttp.GetStringLimitedAsync(url, MaxFeedBytes, FeedTimeout, cancel, allowHttp: false);
+                    all.AddRange(await Task.Run(() => Ics.Parse(text, from, to, "Календарь"), cancel));
                 }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException or UriFormatException)
+                catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or InvalidOperationException or UriFormatException)
                 {
                     error = "Не удалось загрузить календарь: " + ex.Message;
                 }
@@ -125,7 +127,7 @@ public sealed class CalendarService
         }
         catch (Exception)
         {
-            // Нет доступа к календарю Windows (так бывает у программ вне Microsoft Store).
+            // Нет доступа к календарю Windows (так бывает у программ вне Microsoft Store / MSIX).
             _windowsUnavailable = true;
         }
 

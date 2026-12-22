@@ -1,11 +1,11 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Island.Core.Licensing;
-using Island.Core.Settings;
+using Island.Core.Updates;
+using Island.Platform.Network;
 
 namespace Island.Platform.Update;
 
@@ -14,19 +14,22 @@ public sealed record UpdateInfo(Version Version, string Url, string? Sha256, str
 /// <summary>
 /// Самообновление. Источник — либо манифест по HTTPS
 /// {"version":"1.2.0","url":"https://…/Island.zip","sha256":"…","signature":"…","notes":"…"},
-/// либо репозиторий GitHub «владелец/имя» (берётся последний релиз).
-/// Пакет скачивается в фоне, сверяется по SHA-256 и подписи и ставится при перезапуске.
+/// либо репозиторий GitHub «владелец/имя» (берётся последний релиз, подпись — файл «пакет.sig» рядом с пакетом).
+/// Пакет скачивается в фоне и ставится при перезапуске. Подпись ECDSA P-256 и SHA-256 проверяются
+/// как при скачивании, так и повторно непосредственно в <see cref="Apply"/> (защита от TOCTOU).
 /// </summary>
 public sealed partial class UpdateService
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    private const int MaxMetadataBytes = 256 * 1024;
+    private const long MaxPackageBytes = 250L * 1024 * 1024;
+    private static readonly TimeSpan MetadataTimeout = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(10);
 
-    public UpdateService()
-    {
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Island-Updater/1.0");
-    }
+    /// <summary>Пакет, не прошедший проверку подписи: до перезапуска он заново не скачивается.</summary>
+    private string? _rejected;
 
-    public static Version CurrentVersion => (System.Reflection.Assembly.GetEntryAssembly() ?? typeof(UpdateService).Assembly).GetName().Version ?? new Version(1, 0, 0);
+    public static Version CurrentVersion => NormalizeVersion(
+        (System.Reflection.Assembly.GetEntryAssembly() ?? typeof(UpdateService).Assembly).GetName().Version ?? new Version(1, 0, 0));
 
     public async Task<UpdateInfo?> CheckAsync(string? feed, Version current, CancellationToken cancel = default)
     {
@@ -34,8 +37,11 @@ public sealed partial class UpdateService
             return null;
 
         feed = feed.Trim();
-        var info = GitHubRepo().IsMatch(feed) ? await FromGitHubAsync(feed, cancel) : await FromManifestAsync(feed, cancel);
-        return info is not null && info.Version > current ? info : null;
+        var normalizedCurrent = NormalizeVersion(current);
+        var info = GitHubRepo().IsMatch(feed)
+            ? await FromGitHubAsync(feed, normalizedCurrent, cancel).ConfigureAwait(false)
+            : await FromManifestAsync(feed, cancel).ConfigureAwait(false);
+        return info is not null && NormalizeVersion(info.Version) > normalizedCurrent ? info : null;
     }
 
     /// <summary>Скачивает пакет и проверяет его. Возвращает путь к файлу.</summary>
@@ -44,111 +50,167 @@ public sealed partial class UpdateService
         if (!info.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("Обновление принимается только по HTTPS.");
 
+        // Без подписи пакет всё равно не будет установлен — незачем его и скачивать.
+        if (string.IsNullOrWhiteSpace(info.Signature))
+            throw new InvalidOperationException($"У обновления {info.Version} нет подписи, оно не будет установлено.");
+
+        var identity = $"{NormalizeVersion(info.Version)}|{info.Url}";
+        if (_rejected == identity)
+            throw new InvalidOperationException($"Обновление {info.Version} не прошло проверку подписи.");
+
         var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Island", "updates");
         Directory.CreateDirectory(folder);
         var extension = Path.GetExtension(new Uri(info.Url).AbsolutePath).ToLowerInvariant();
         if (extension is not (".zip" or ".exe" or ".msi"))
             extension = ".zip";
-        var path = Path.Combine(folder, $"Island-{info.Version}{extension}");
+        var path = Path.Combine(folder, $"Island-{NormalizeVersion(info.Version)}{extension}");
 
-        using (var response = await _http.GetAsync(info.Url, HttpCompletionOption.ResponseHeadersRead, cancel))
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".part";
+        try
         {
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? 0;
-            await using var source = await response.Content.ReadAsStreamAsync(cancel);
-            await using var target = File.Create(path);
-            var buffer = new byte[81920];
-            long done = 0;
-            int read;
-            while ((read = await source.ReadAsync(buffer, cancel)) > 0)
-            {
-                await target.WriteAsync(buffer.AsMemory(0, read), cancel);
-                done += read;
-                if (total > 0)
-                    progress?.Report(done / (double)total);
-            }
+            return await DownloadVerifiedAsync(info, path, temp, identity, progress, cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            TryDeleteFile(temp);
+        }
+    }
+
+    private async Task<string> DownloadVerifiedAsync(UpdateInfo info, string path, string temp, string identity, IProgress<double>? progress, CancellationToken cancel)
+    {
+        await using (var target = File.Create(temp))
+        {
+            await PlatformHttp.DownloadToStreamLimitedAsync(
+                info.Url,
+                target,
+                MaxPackageBytes,
+                DownloadTimeout,
+                progress,
+                cancel,
+                allowHttp: false).ConfigureAwait(false);
         }
 
-        var hash = Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(path, cancel)));
+        string hash;
+        await using (var input = File.OpenRead(temp))
+            hash = Convert.ToHexString(await SHA256.HashDataAsync(input, cancel).ConfigureAwait(false));
+
         if (!string.IsNullOrWhiteSpace(info.Sha256) && !hash.Equals(info.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
-        {
-            File.Delete(path);
             throw new InvalidOperationException("Контрольная сумма обновления не совпала. Файл удалён.");
-        }
 
-        if (!string.IsNullOrWhiteSpace(info.Signature) && !VerifySignature(info.Version, hash, info.Signature))
+        var normalizedVersion = NormalizeVersion(info.Version);
+        if (!UpdateSignature.Verify(normalizedVersion, hash, info.Signature))
         {
-            File.Delete(path);
+            _rejected = identity;
             throw new InvalidOperationException("Подпись обновления недействительна. Файл удалён.");
         }
 
+        File.Move(temp, path, overwrite: true);
+
+        // Сохраняем проверенные метаданные рядом с пакетом для повторной криптопроверки перед установкой (защита от TOCTOU).
+        var verifyPath = VerifyPathFor(path);
+        var verifyTemp = verifyPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var metadata = new VerifiedPackage(normalizedVersion.ToString(), hash, info.Signature!.Trim());
+            File.WriteAllText(verifyTemp, JsonSerializer.Serialize(metadata));
+            File.Move(verifyTemp, verifyPath, overwrite: true);
+        }
+        finally
+        {
+            TryDeleteFile(verifyTemp);
+        }
+
+        CleanupStalePackages(Path.GetDirectoryName(path)!, path, verifyPath);
         return path;
     }
 
     /// <summary>
-    /// Ставит обновление: архив распаковывается поверх папки приложения после его выхода,
-    /// установщик просто запускается. После вызова приложение должно завершиться.
+    /// Ставит обновление: перед запуском заново проверяет SHA-256 и подпись ECDSA P-256,
+    /// затем архив распаковывается поверх папки приложения после его выхода, а установщик запускается.
+    /// После вызова приложение должно завершиться.
     /// </summary>
     public static bool Apply(string package)
     {
         var exe = Environment.ProcessPath;
-        if (exe is null || !File.Exists(package))
+        if (exe is null || string.IsNullOrWhiteSpace(package) || !File.Exists(package))
             return false;
 
-        if (!package.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        var extension = Path.GetExtension(package).ToLowerInvariant();
+        if (extension is not (".zip" or ".exe" or ".msi"))
+            return false;
+
+        if (!ReverifyPackage(package, out var verifiedSha256))
+            return false;
+
+        if (extension != ".zip")
         {
-            Process.Start(new ProcessStartInfo(package) { UseShellExecute = true });
-            return true;
+            using var installer = Process.Start(new ProcessStartInfo(package) { UseShellExecute = true });
+            return installer is not null;
         }
 
-        var folder = Path.GetDirectoryName(exe)!;
-        var script = Path.Combine(Path.GetTempPath(), $"island-update-{Guid.NewGuid():N}.cmd");
-        var pid = Environment.ProcessId;
-        var text =
-            $"""
-            @echo off
-            chcp 65001 >nul
-            :wait
-            tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul
-            if not errorlevel 1 (
-              timeout /t 1 /nobreak >nul
-              goto wait
-            )
-            powershell -NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath '{package.Replace("'", "''")}' -DestinationPath '{folder.Replace("'", "''")}' -Force"
-            start "" "{exe}"
-            del "%~f0"
-            """;
-        File.WriteAllText(script, text, new UTF8Encoding(false));
-        Process.Start(new ProcessStartInfo("cmd.exe", $"/c \"{script}\"")
+        var script = Path.Combine(Path.GetDirectoryName(package)!, $"apply-{Guid.NewGuid():N}.ps1");
+        using (var source = typeof(UpdateService).Assembly.GetManifestResourceStream("Island.ApplyUpdate.ps1")!)
+        using (var output = File.Create(script))
+            source.CopyTo(output);
+
+        var powerShell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        var start = new ProcessStartInfo(powerShell) { CreateNoWindow = true, UseShellExecute = false };
+        foreach (var argument in new[]
         {
-            CreateNoWindow = true,
-            UseShellExecute = false,
-            WindowStyle = ProcessWindowStyle.Hidden
-        });
-        return true;
+            "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", script,
+            "-Package", package,
+            "-Executable", exe,
+            "-ParentProcessId", Environment.ProcessId.ToString(),
+            "-ExpectedSha256", verifiedSha256
+        })
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        using var process = Process.Start(start);
+        return process is not null;
     }
 
-    /// <summary>Подпись манифеста: ECDSA над строкой «версия|sha256» тем же ключом, что и лицензии.</summary>
-    public static bool VerifySignature(Version version, string sha256, string signature)
+    private static bool ReverifyPackage(string package, out string sha256)
     {
+        sha256 = "";
+        var verifyPath = VerifyPathFor(package);
+        if (!File.Exists(verifyPath))
+            return false;
+
         try
         {
-            using var ecdsa = ECDsa.Create();
-            ecdsa.ImportSubjectPublicKeyInfo(Convert.FromBase64String(LicenseKey.PublicKey), out _);
-            var data = Encoding.UTF8.GetBytes($"{version}|{sha256.ToUpperInvariant()}");
-            return ecdsa.VerifyData(data, Convert.FromBase64String(signature), HashAlgorithmName.SHA256);
+            var info = new FileInfo(package);
+            if (info.Length <= 0 || info.Length > MaxPackageBytes)
+                return false;
+
+            var metadata = JsonSerializer.Deserialize<VerifiedPackage>(File.ReadAllText(verifyPath));
+            if (metadata is null
+                || !UpdateSignature.TryVersion(metadata.Version, out var version)
+                || string.IsNullOrWhiteSpace(metadata.Sha256)
+                || string.IsNullOrWhiteSpace(metadata.Signature))
+                return false;
+
+            // Защита от отката на старую подписанную версию.
+            if (NormalizeVersion(version) <= CurrentVersion)
+                return false;
+
+            using var stream = File.OpenRead(package);
+            var actualHash = Convert.ToHexString(SHA256.HashData(stream));
+            if (!actualHash.Equals(metadata.Sha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!UpdateSignature.Verify(version, actualHash, metadata.Signature))
+                return false;
+
+            sha256 = actualHash;
+            return true;
         }
-        catch (Exception ex) when (ex is FormatException or CryptographicException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             return false;
         }
-    }
-
-    public static string Sign(string privateKeyBase64, Version version, string sha256)
-    {
-        using var ecdsa = ECDsa.Create();
-        ecdsa.ImportPkcs8PrivateKey(Convert.FromBase64String(privateKeyBase64), out _);
-        return Convert.ToBase64String(ecdsa.SignData(Encoding.UTF8.GetBytes($"{version}|{sha256.ToUpperInvariant()}"), HashAlgorithmName.SHA256));
     }
 
     private async Task<UpdateInfo?> FromManifestAsync(string url, CancellationToken cancel)
@@ -156,42 +218,46 @@ public sealed partial class UpdateService
         if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return null;
 
-        using var document = JsonDocument.Parse(await _http.GetStringAsync(url, cancel));
+        var json = await PlatformHttp.GetStringLimitedAsync(url, MaxMetadataBytes, MetadataTimeout, cancel, allowHttp: false).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
-        if (!root.TryGetProperty("version", out var versionNode) || !TryVersion(versionNode.GetString(), out var version))
+        if (!root.TryGetProperty("version", out var versionNode) || !UpdateSignature.TryVersion(versionNode.GetString(), out var version))
             return null;
         if (!root.TryGetProperty("url", out var urlNode) || urlNode.GetString() is not { Length: > 0 } package)
             return null;
 
         return new UpdateInfo(
-            version,
+            NormalizeVersion(version),
             package,
             root.TryGetProperty("sha256", out var sha) ? sha.GetString() : null,
             root.TryGetProperty("signature", out var signature) ? signature.GetString() : null,
             root.TryGetProperty("notes", out var notes) ? notes.GetString() ?? "" : "");
     }
 
-    private async Task<UpdateInfo?> FromGitHubAsync(string repo, CancellationToken cancel)
+    private async Task<UpdateInfo?> FromGitHubAsync(string repo, Version current, CancellationToken cancel)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{repo}/releases/latest");
         request.Headers.Accept.ParseAdd("application/vnd.github+json");
-        using var response = await _http.SendAsync(request, cancel);
-        if (!response.IsSuccessStatusCode)
+        var (status, body) = await PlatformHttp.SendStatusLimitedAsync(request, MaxMetadataBytes, MetadataTimeout, cancel, allowHttp: false).ConfigureAwait(false);
+        if ((int)status is < 200 or >= 300 || body.Length == 0)
             return null;
 
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancel));
+        using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
-        if (!TryVersion(root.GetProperty("tag_name").GetString(), out var version))
+        if (!root.TryGetProperty("tag_name", out var tagNode)
+            || !UpdateSignature.TryVersion(tagNode.GetString(), out var version)
+            || NormalizeVersion(version) <= current)
             return null;
 
         string? package = null;
         string? sha256 = null;
-        if (root.TryGetProperty("assets", out var assets))
+        string? signatureUrl = null;
+        if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
         {
             // GitHub сам считает контрольную сумму файла релиза и отдаёт её в поле digest («sha256:…»).
             var files = assets.EnumerateArray()
                 .Select(asset => (
-                    Url: asset.GetProperty("browser_download_url").GetString() ?? "",
+                    Url: asset.TryGetProperty("browser_download_url", out var urlProp) ? urlProp.GetString() ?? "" : "",
                     Digest: asset.TryGetProperty("digest", out var digest) && digest.ValueKind == JsonValueKind.String ? digest.GetString() : null))
                 .Where(file => file.Url.Length > 0)
                 .ToList();
@@ -204,113 +270,83 @@ public sealed partial class UpdateService
             package = chosen.Url;
             if (chosen.Digest is { } text && text.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
                 sha256 = text[7..];
+
+            // Подпись лежит в выпуске отдельным файлом: «Island-x64.zip.sig» рядом с «Island-x64.zip».
+            if (package is not null)
+                signatureUrl = files.FirstOrDefault(file => file.Url.Equals(package + ".sig", StringComparison.OrdinalIgnoreCase)).Url;
         }
 
         if (package is null)
             return null;
 
-        var notes = root.TryGetProperty("body", out var body) ? body.GetString() ?? "" : "";
-        return new UpdateInfo(version, package, sha256, null, notes);
+        string? signature = null;
+        if (signatureUrl is not null && signatureUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            using var sigRequest = new HttpRequestMessage(HttpMethod.Get, signatureUrl);
+            var (sigStatus, sigBytes) = await PlatformHttp.SendStatusLimitedAsync(sigRequest, MaxMetadataBytes, MetadataTimeout, cancel, allowHttp: false).ConfigureAwait(false);
+            if (sigStatus == HttpStatusCode.OK && sigBytes.Length > 0)
+            {
+                signature = PlatformHttp.DecodeUtf8String(sigBytes).Trim();
+                if (signature.Length is 0 or > 512)
+                    signature = null;
+            }
+        }
+
+        var notes = root.TryGetProperty("body", out var bodyNode) ? bodyNode.GetString() ?? "" : "";
+        return new UpdateInfo(NormalizeVersion(version), package, sha256, signature, notes);
     }
 
-    private static bool TryVersion(string? text, out Version version)
+    private static Version NormalizeVersion(Version version)
     {
-        version = new Version(0, 0);
-        if (string.IsNullOrWhiteSpace(text))
-            return false;
-
-        var match = VersionNumber().Match(text);
-        return match.Success && Version.TryParse(match.Value, out version!);
+        var build = Math.Max(0, version.Build);
+        return version.Revision > 0
+            ? new Version(version.Major, version.Minor, build, version.Revision)
+            : new Version(version.Major, version.Minor, build);
     }
+
+    private static string VerifyPathFor(string package) => package + ".verify";
+
+    private static void CleanupStalePackages(string folder, string keepPackage, string keepVerify)
+    {
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(folder))
+            {
+                if (file.Equals(keepPackage, StringComparison.OrdinalIgnoreCase)
+                    || file.Equals(keepVerify, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var name = Path.GetFileName(file);
+                if (name.EndsWith(".part", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".verify", StringComparison.OrdinalIgnoreCase)
+                    || (name.StartsWith("Island-", StringComparison.OrdinalIgnoreCase)
+                        && (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                            || name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                            || name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))))
+                {
+                    TryDeleteFile(file);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private sealed record VerifiedPackage(string Version, string Sha256, string Signature);
 
     [GeneratedRegex(@"^[\w.-]+/[\w.-]+$")]
     private static partial Regex GitHubRepo();
-
-    [GeneratedRegex(@"\d+(\.\d+){1,3}")]
-    private static partial Regex VersionNumber();
-}
-
-/// <summary>
-/// Пробный срок и ключ. Дата первого запуска хранится в базе и в реестре — берётся более ранняя,
-/// чтобы удаление папки с данными не начинало пробный срок заново.
-/// </summary>
-public sealed class LicenseService
-{
-    private const string RegistryKey = @"Software\Island";
-
-    private readonly Storage.KeyValueStore _values;
-    private readonly SettingsStore _settings;
-
-    public LicenseService(Storage.KeyValueStore values, SettingsStore settings)
-    {
-        _values = values;
-        _settings = settings;
-        Status = Evaluate();
-    }
-
-    public LicenseStatus Status { get; private set; }
-
-    public event Action? Changed;
-
-    public bool Allows(ProFeature feature) => Status.Allows(feature);
-
-    public void Refresh()
-    {
-        var before = Status;
-        Status = Evaluate();
-        if (before != Status)
-            Changed?.Invoke();
-    }
-
-    /// <summary>Проверяет ключ и, если он подходит, сохраняет его в настройках.</summary>
-    public bool Activate(string key)
-    {
-        if (!LicenseKey.TryRead(key, out var payload) || (payload.ValidUntil is { } until && until < DateTime.UtcNow.Date))
-            return false;
-
-        _settings.Current.LicenseKey = key.Trim();
-        _settings.Save();
-        Refresh();
-        return Status.Kind == LicenseKind.Pro;
-    }
-
-    private LicenseStatus Evaluate()
-    {
-        var now = DateTime.UtcNow;
-        var first = ReadTime(_values.Get("first_run"));
-        var isolated = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ISLAND_DATA_DIR"));
-
-        if (!isolated)
-        {
-            try
-            {
-                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegistryKey);
-                var stored = ReadTime(key.GetValue("Since") as string);
-                if (stored is not null && (first is null || stored < first))
-                    first = stored;
-                first ??= now;
-                key.SetValue("Since", first.Value.Ticks.ToString());
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
-            {
-            }
-        }
-
-        first ??= now;
-        _values.Set("first_run", first.Value.Ticks.ToString());
-
-        var seen = ReadTime(_values.Get("last_seen")) ?? now;
-        if (now > seen)
-        {
-            seen = now;
-            _values.Set("last_seen", now.Ticks.ToString());
-        }
-
-        return LicenseStatus.Evaluate(first.Value, seen, now, _settings.Current.LicenseKey);
-    }
-
-    private static DateTime? ReadTime(string? text)
-    {
-        return long.TryParse(text, out var ticks) && ticks > 0 && ticks < DateTime.MaxValue.Ticks ? new DateTime(ticks, DateTimeKind.Utc) : null;
-    }
 }

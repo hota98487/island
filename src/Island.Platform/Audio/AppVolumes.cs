@@ -1,6 +1,7 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
+using Island.Platform.Native;
 using NAudio.CoreAudioApi;
 
 namespace Island.Platform.Audio;
@@ -9,7 +10,8 @@ namespace Island.Platform.Audio;
 /// <param name="Key">Путь к программе либо «system» для системных звуков.</param>
 /// <param name="ProcessIds">Все процессы программы, у которых есть звуковая сессия. 0 — системные звуки.</param>
 /// <param name="Playing">Сейчас из программы действительно идёт звук.</param>
-public sealed record AppAudio(string Key, IReadOnlyList<uint> ProcessIds, string Name, string? ExePath, float Volume, bool Muted, bool Playing);
+/// <param name="Peak">Текущий пиковый уровень сигнала программы (0..1) для живого индикатора в микшере.</param>
+public sealed record AppAudio(string Key, IReadOnlyList<uint> ProcessIds, string Name, string? ExePath, float Volume, bool Muted, bool Playing, float Peak = 0f);
 
 /// <summary>
 /// Громкость отдельных программ — то же, что «Микшер громкости» Windows. Звуковые сессии
@@ -19,6 +21,10 @@ public sealed record AppAudio(string Key, IReadOnlyList<uint> ProcessIds, string
 public static class AppVolumes
 {
     private const string SystemKey = "system";
+    private const int MaxCachedNames = 256;
+
+    private static readonly FieldInfo? SessionEnumeratorComField =
+        typeof(SessionCollection).GetField("audioSessionEnumerator", BindingFlags.Instance | BindingFlags.NonPublic);
     private static readonly Dictionary<string, string> Names = new(StringComparer.OrdinalIgnoreCase);
     private static readonly object Gate = new();
 
@@ -28,21 +34,12 @@ public static class AppVolumes
     public static IReadOnlyList<AppAudio> List()
     {
         lock (AudioDevices.Gate)
-        {
-            var list = ReadList();
-            if (list.Count == 0 && LastError?.StartsWith(nameof(InvalidCastException), StringComparison.Ordinal) == true)
-            {
-                Thread.Sleep(60);
-                list = ReadList();
-            }
-
-            return list;
-        }
+            return ReadList();
     }
 
     private static IReadOnlyList<AppAudio> ReadList()
     {
-        var groups = new Dictionary<string, (List<uint> Pids, string Name, string? Path, float Volume, bool Muted, bool Playing)>(StringComparer.OrdinalIgnoreCase);
+        var groups = new Dictionary<string, (HashSet<uint> Pids, string Name, string? Path, float Volume, bool Muted, bool Playing, float Peak)>(StringComparer.OrdinalIgnoreCase);
         LastError = null;
         try
         {
@@ -51,45 +48,54 @@ public static class AppVolumes
             var manager = device.AudioSessionManager;
             using var release = new Release(manager.Dispose);
             var sessions = manager.Sessions;
-            for (var i = 0; i < sessions.Count; i++)
+            try
             {
-                var session = sessions[i];
-                try
+                var count = sessions.Count;
+                for (var i = 0; i < count; i++)
                 {
-                    if (session.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired)
-                        continue;
-
-                    var system = session.IsSystemSoundsSession;
-                    var pid = system ? 0u : session.GetProcessID;
-                    if (!system && (pid == 0 || pid == (uint)Environment.ProcessId))
-                        continue;
-
-                    var path = system ? null : ProcessPath(pid);
-                    var key = system ? SystemKey : path ?? "pid:" + pid;
-                    var volume = session.SimpleAudioVolume.Volume;
-                    var muted = session.SimpleAudioVolume.Mute;
-                    var playing = session.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive
-                                  && session.AudioMeterInformation.MasterPeakValue > 0.0005f;
-
-                    if (groups.TryGetValue(key, out var group))
+                    var session = sessions[i];
+                    try
                     {
-                        group.Pids.Add(pid);
-                        groups[key] = (group.Pids, group.Name, group.Path, Math.Max(group.Volume, volume), group.Muted && muted, group.Playing || playing);
+                        if (session.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired)
+                            continue;
+
+                        var system = session.IsSystemSoundsSession;
+                        var pid = system ? 0u : session.GetProcessID;
+                        if (!system && (pid == 0 || pid == (uint)Environment.ProcessId))
+                            continue;
+
+                        var path = system ? null : ProcessPath(pid);
+                        var key = system ? SystemKey : path ?? "pid:" + pid;
+                        var volume = session.SimpleAudioVolume.Volume;
+                        var muted = session.SimpleAudioVolume.Mute;
+                        var active = session.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive;
+                        var peak = active ? Math.Clamp(session.AudioMeterInformation.MasterPeakValue, 0f, 1f) : 0f;
+                        var playing = active && peak > 0.0005f;
+
+                        if (groups.TryGetValue(key, out var group))
+                        {
+                            group.Pids.Add(pid);
+                            groups[key] = (group.Pids, group.Name, group.Path, Math.Max(group.Volume, volume), group.Muted && muted, group.Playing || playing, Math.Max(group.Peak, peak));
+                        }
+                        else
+                        {
+                            var name = system ? "Системные звуки" : NameOf(pid, path, session.DisplayName);
+                            groups[key] = ([pid], name, path, volume, muted, playing, peak);
+                        }
                     }
-                    else
+                    catch (Exception ex) when (ex is COMException or InvalidCastException or ArgumentException)
                     {
-                        var name = system ? "Системные звуки" : NameOf(pid, path, session.DisplayName);
-                        groups[key] = ([pid], name, path, volume, muted, playing);
+                        // Программа закрылась прямо во время перечисления.
+                    }
+                    finally
+                    {
+                        session.Dispose();
                     }
                 }
-                catch (Exception ex) when (ex is COMException or InvalidCastException or ArgumentException)
-                {
-                    // Программа закрылась прямо во время перечисления.
-                }
-                finally
-                {
-                    session.Dispose();
-                }
+            }
+            finally
+            {
+                ReleaseSessions(sessions);
             }
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException or InvalidOperationException)
@@ -99,7 +105,7 @@ public static class AppVolumes
         }
 
         return groups
-            .Select(pair => new AppAudio(pair.Key, pair.Value.Pids, pair.Value.Name, pair.Value.Path, pair.Value.Volume, pair.Value.Muted, pair.Value.Playing))
+            .Select(pair => new AppAudio(pair.Key, pair.Value.Pids.ToList(), pair.Value.Name, pair.Value.Path, pair.Value.Volume, pair.Value.Muted, pair.Value.Playing, pair.Value.Peak))
             .OrderBy(app => app.Key == SystemKey)
             .ThenByDescending(app => app.Playing)
             .ThenBy(app => app.Name, StringComparer.CurrentCultureIgnoreCase)
@@ -126,6 +132,10 @@ public static class AppVolumes
 
     private static bool ApplyCore(IReadOnlyCollection<uint> processIds, Action<AudioSessionControl> change)
     {
+        if (processIds.Count == 0)
+            return false;
+
+        var pidSet = processIds as HashSet<uint> ?? new HashSet<uint>(processIds);
         var done = false;
         try
         {
@@ -134,25 +144,33 @@ public static class AppVolumes
             var manager = device.AudioSessionManager;
             using var release = new Release(manager.Dispose);
             var sessions = manager.Sessions;
-            for (var i = 0; i < sessions.Count; i++)
+            try
             {
-                var session = sessions[i];
-                try
+                var count = sessions.Count;
+                for (var i = 0; i < count; i++)
                 {
-                    var pid = session.IsSystemSoundsSession ? 0u : session.GetProcessID;
-                    if (!processIds.Contains(pid))
-                        continue;
+                    var session = sessions[i];
+                    try
+                    {
+                        var pid = session.IsSystemSoundsSession ? 0u : session.GetProcessID;
+                        if (!pidSet.Contains(pid))
+                            continue;
 
-                    change(session);
-                    done = true;
+                        change(session);
+                        done = true;
+                    }
+                    catch (Exception ex) when (ex is COMException or InvalidCastException or ArgumentException)
+                    {
+                    }
+                    finally
+                    {
+                        session.Dispose();
+                    }
                 }
-                catch (Exception ex) when (ex is COMException or InvalidCastException or ArgumentException)
-                {
-                }
-                finally
-                {
-                    session.Dispose();
-                }
+            }
+            finally
+            {
+                ReleaseSessions(sessions);
             }
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException or InvalidOperationException)
@@ -189,7 +207,12 @@ public static class AppVolumes
             }
 
             lock (Gate)
+            {
+                if (Names.Count >= MaxCachedNames)
+                    Names.Clear();
                 Names[path] = name;
+            }
+
             return name;
         }
 
@@ -205,22 +228,13 @@ public static class AppVolumes
     }
 
     /// <summary>Полный путь к файлу процесса. Работает и для процессов, запущенных с правами администратора.</summary>
-    public static string? ProcessPath(uint pid)
-    {
-        var handle = OpenProcess(0x1000, false, pid);
-        if (handle == IntPtr.Zero)
-            return null;
+    public static string? ProcessPath(uint pid) => NativeMethods.QueryProcessPath(pid);
 
-        try
-        {
-            var buffer = new StringBuilder(1024);
-            var size = buffer.Capacity;
-            return QueryFullProcessImageName(handle, 0, buffer, ref size) ? buffer.ToString(0, size) : null;
-        }
-        finally
-        {
-            CloseHandle(handle);
-        }
+    private static void ReleaseSessions(SessionCollection sessions)
+    {
+        var com = SessionEnumeratorComField?.GetValue(sessions);
+        if (com is not null && Marshal.IsComObject(com))
+            Marshal.ReleaseComObject(com);
     }
 
     /// <summary>AudioSessionManager освобождает подписку на события методом Dispose, но IDisposable не реализует.</summary>
@@ -228,13 +242,4 @@ public static class AppVolumes
     {
         public void Dispose() => release();
     }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool CloseHandle(IntPtr handle);
 }

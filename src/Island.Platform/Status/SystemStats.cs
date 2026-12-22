@@ -27,6 +27,7 @@ public sealed class SystemStats : IDisposable
     private const uint PdhNoCap100 = 0x00008000;
     private const int PdhMoreData = unchecked((int)0x800007D2);
 
+    private readonly object _sync = new();
     private long _idle;
     private long _total;
     private IntPtr _query;
@@ -35,133 +36,214 @@ public sealed class SystemStats : IDisposable
     private IntPtr _zoneQuery;
     private IntPtr _zoneCounter;
     private bool _zoneFailed;
+    private IntPtr _pdhBuffer;
+    private int _pdhBufferSize;
+    private bool _disposed;
+
+    // Счётчики читаются без аллокаций: имя экземпляра приходит срезом, а не строкой, накопитель
+    // по движкам видеокарты переиспользуется между опросами, обработчики создаются один раз.
+    private readonly Dictionary<string, double> _engines = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, double>.AlternateLookup<ReadOnlySpan<char>> _engineLookup;
+    private readonly CounterEach _zoneEach;
+    private readonly CounterEach _engineEach;
+    private double _zoneHottest;
+
+    /// <summary>Обработчик одного экземпляра счётчика: имя приходит срезом, поэтому строку не создаём.</summary>
+    private delegate void CounterEach(ReadOnlySpan<char> name, double value);
+
+    public SystemStats()
+    {
+        _engineLookup = _engines.GetAlternateLookup<ReadOnlySpan<char>>();
+        _zoneEach = (_, kelvin) => _zoneHottest = Math.Max(_zoneHottest, kelvin - 273.15);
+        _engineEach = AccumulateEngine;
+    }
 
     public StatsSnapshot Current { get; private set; } = StatsSnapshot.Empty;
 
     /// <summary>Снимает показания. Между вызовами должна пройти хотя бы секунда.</summary>
     /// <param name="withGpu">
-    /// Истина — читать ещё загрузку и температуру видеокарты и термозону. Это делается, только пока
-    /// на них смотрят: постоянный опрос не давал бы дискретной видеокарте ноутбука уснуть.
+    /// Истина — читать ещё загрузку и температуру видеокарты и термозону. Когда ложь —
+    /// PDH-запросы сразу закрываются, чтобы не будить спящую дискретную видеокарту ноутбука.
     /// </param>
     public StatsSnapshot Poll(bool withGpu)
     {
-        var cpu = Current.Cpu;
-        if (GetSystemTimes(out var idle, out var kernel, out var user))
+        lock (_sync)
         {
-            // Время ядра уже включает простой.
-            var total = kernel + user;
-            var deltaTotal = total - _total;
-            var deltaIdle = idle - _idle;
-            if (_total != 0 && deltaTotal > 0)
-                cpu = (int)Math.Round(Math.Clamp(100.0 * (deltaTotal - deltaIdle) / deltaTotal, 0, 100));
-            _idle = idle;
-            _total = total;
-        }
+            if (_disposed)
+                return Current;
 
-        var memory = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
-        var ram = 0;
-        double used = 0, all = 0;
-        if (GlobalMemoryStatusEx(ref memory))
-        {
-            const double gigabyte = 1024d * 1024d * 1024d;
-            all = memory.TotalPhysical / gigabyte;
-            used = (memory.TotalPhysical - memory.AvailablePhysical) / gigabyte;
-            ram = (int)memory.MemoryLoad;
-        }
+            var cpu = Current.Cpu;
+            if (GetSystemTimes(out var idle, out var kernel, out var user))
+            {
+                // Время ядра уже включает простой.
+                var total = kernel + user;
+                var deltaTotal = total - _total;
+                var deltaIdle = idle - _idle;
+                if (_total != 0 && deltaTotal > 0)
+                    cpu = (int)Math.Round(Math.Clamp(100.0 * (deltaTotal - deltaIdle) / deltaTotal, 0, 100));
+                _idle = idle;
+                _total = total;
+            }
 
-        Current = withGpu
-            ? new StatsSnapshot(cpu, ram, used, all, ReadGpu(), GpuThermal.Read(), ReadZone(), Detailed: true)
-            : new StatsSnapshot(cpu, ram, used, all, null);
-        return Current;
+            var memory = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+            var ram = 0;
+            double used = 0, all = 0;
+            if (GlobalMemoryStatusEx(ref memory))
+            {
+                const double gigabyte = 1024d * 1024d * 1024d;
+                all = memory.TotalPhysical / gigabyte;
+                used = (memory.TotalPhysical - memory.AvailablePhysical) / gigabyte;
+                ram = (int)memory.MemoryLoad;
+            }
+
+            if (!withGpu)
+            {
+                // Закрываем PDH-запросы сразу после ухода со страницы виджетов, чтобы не держать драйвер ГП активным.
+                CloseQuery(ref _query, ref _counter);
+                CloseQuery(ref _zoneQuery, ref _zoneCounter);
+                Current = new StatsSnapshot(cpu, ram, used, all, null);
+                return Current;
+            }
+
+            Current = new StatsSnapshot(cpu, ram, used, all, ReadGpuLocked(), GpuThermal.Read(), ReadZoneLocked(), Detailed: true);
+            return Current;
+        }
     }
 
     public void Dispose()
     {
-        if (_query != IntPtr.Zero)
-            PdhCloseQuery(_query);
-        if (_zoneQuery != IntPtr.Zero)
-            PdhCloseQuery(_zoneQuery);
-        _query = IntPtr.Zero;
-        _zoneQuery = IntPtr.Zero;
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            CloseQuery(ref _query, ref _counter);
+            CloseQuery(ref _zoneQuery, ref _zoneCounter);
+            if (_pdhBuffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_pdhBuffer);
+                _pdhBuffer = IntPtr.Zero;
+                _pdhBufferSize = 0;
+            }
+        }
+    }
+
+    private static void CloseQuery(ref IntPtr query, ref IntPtr counter)
+    {
+        if (query != IntPtr.Zero)
+        {
+            PdhCloseQuery(query);
+            query = IntPtr.Zero;
+        }
+
+        counter = IntPtr.Zero;
     }
 
     /// <summary>
     /// Самая горячая термозона ACPI, °C. Счётчик отдаёт кельвины. Зон может не быть совсем
     /// (так на многих ноутбуках и настольных платах) — тогда источник отключается.
     /// </summary>
-    private int? ReadZone()
+    private int? ReadZoneLocked()
     {
         if (_zoneFailed)
             return null;
 
         try
         {
-            if (_zoneQuery == IntPtr.Zero
-                && (PdhOpenQuery(null, IntPtr.Zero, out _zoneQuery) != 0
-                    || PdhAddEnglishCounter(_zoneQuery, @"\Thermal Zone Information(*)\Temperature", IntPtr.Zero, out _zoneCounter) != 0))
+            if (_zoneQuery == IntPtr.Zero)
             {
-                _zoneFailed = true;
-                return null;
+                if (PdhOpenQuery(null, IntPtr.Zero, out _zoneQuery) != 0
+                    || PdhAddEnglishCounter(_zoneQuery, @"\Thermal Zone Information(*)\Temperature", IntPtr.Zero, out _zoneCounter) != 0)
+                {
+                    CloseQuery(ref _zoneQuery, ref _zoneCounter);
+                    _zoneFailed = true;
+                    return null;
+                }
             }
 
             if (PdhCollectQueryData(_zoneQuery) != 0)
             {
+                CloseQuery(ref _zoneQuery, ref _zoneCounter);
                 _zoneFailed = true;
                 return null;
             }
 
-            double hottest = 0;
-            if (!ReadCounters(_zoneCounter, (_, kelvin) => hottest = Math.Max(hottest, kelvin - 273.15)))
+            _zoneHottest = 0;
+            if (!ReadCountersLocked(_zoneCounter, _zoneEach))
                 return null;
+
+            var hottest = _zoneHottest;
 
             // Зоны-заглушки отдают ноль или значение вне разумного диапазона — их не показываем.
             return hottest is >= 15 and <= 125 ? (int)Math.Round(hottest) : null;
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or AccessViolationException)
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
+            CloseQuery(ref _zoneQuery, ref _zoneCounter);
             _zoneFailed = true;
             return null;
         }
     }
 
-    /// <summary>Читает все экземпляры счётчика с шаблоном «*». Ложь — данных нет.</summary>
-    private static bool ReadCounters(IntPtr counter, Action<string, double> each)
+    /// <summary>Читает все валидные (CStatus == 0 / NEW_DATA) экземпляры счётчика с шаблоном «*».</summary>
+    private unsafe bool ReadCountersLocked(IntPtr counter, CounterEach each)
     {
         uint size = 0;
         var status = PdhGetFormattedCounterArray(counter, PdhFormatDouble | PdhNoCap100, ref size, out _, IntPtr.Zero);
         if (status != PdhMoreData || size == 0)
             return false;
 
-        var buffer = Marshal.AllocHGlobal((int)size);
-        try
+        if (_pdhBufferSize < (int)size)
         {
-            if (PdhGetFormattedCounterArray(counter, PdhFormatDouble | PdhNoCap100, ref size, out var count, buffer) != 0)
-                return false;
-
-            // Элемент: указатель на имя (8), статус (4), выравнивание (4), значение double (8).
-            const int itemSize = 24;
-            for (var i = 0; i < count; i++)
-            {
-                var item = buffer + i * itemSize;
-                var name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item)) ?? "";
-                var value = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(item + 16));
-                if (!double.IsNaN(value))
-                    each(name, value);
-            }
-
-            return count > 0;
+            if (_pdhBuffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(_pdhBuffer);
+            _pdhBuffer = Marshal.AllocHGlobal((int)size);
+            _pdhBufferSize = (int)size;
         }
-        finally
+
+        if (PdhGetFormattedCounterArray(counter, PdhFormatDouble | PdhNoCap100, ref size, out var count, _pdhBuffer) != 0)
+            return false;
+
+        var stride = sizeof(PdhFmtCounterValueItem);
+        var valid = 0;
+        for (var i = 0; i < count; i++)
         {
-            Marshal.FreeHGlobal(buffer);
+            var item = (PdhFmtCounterValueItem*)((byte*)_pdhBuffer + (nint)i * stride);
+            // 0 = PDH_CSTATUS_VALID_DATA, 1 = PDH_CSTATUS_NEW_DATA; остальные коды — нет данных или ошибка счётчика.
+            if (item->Value.CStatus is not (0u or 1u))
+                continue;
+
+            var value = item->Value.DoubleValue;
+            if (double.IsNaN(value) || double.IsInfinity(value))
+                continue;
+
+            // Имя экземпляра — срез прямо из буфера PDH: строк на каждый счётчик больше не создаём.
+            each(ReadName(item->Name), value);
+            valid++;
         }
+
+        return valid > 0;
+    }
+
+    private static unsafe ReadOnlySpan<char> ReadName(IntPtr name)
+    {
+        if (name == IntPtr.Zero)
+            return default;
+
+        var start = (char*)name;
+        var length = 0;
+        while (start[length] != '\0')
+            length++;
+
+        return new ReadOnlySpan<char>(start, length);
     }
 
     /// <summary>
     /// Каждый процесс держит по счётчику на каждый «движок» видеокарты (3D, декодирование…).
     /// Загрузка движка — сумма по процессам, загрузка карты — самый занятый движок.
     /// </summary>
-    private int? ReadGpu()
+    private int? ReadGpuLocked()
     {
         if (_gpuFailed)
             return null;
@@ -173,6 +255,7 @@ public sealed class SystemStats : IDisposable
                 if (PdhOpenQuery(null, IntPtr.Zero, out _query) != 0
                     || PdhAddEnglishCounter(_query, @"\GPU Engine(*)\Utilization Percentage", IntPtr.Zero, out _counter) != 0)
                 {
+                    CloseQuery(ref _query, ref _counter);
                     _gpuFailed = true;
                     return null;
                 }
@@ -185,26 +268,58 @@ public sealed class SystemStats : IDisposable
             if (PdhCollectQueryData(_query) != 0)
                 return null;
 
-            var engines = new Dictionary<string, double>();
-            var read = ReadCounters(_counter, (name, value) =>
-            {
-                if (value <= 0)
-                    return;
-
-                var cut = name.IndexOf("luid", StringComparison.OrdinalIgnoreCase);
-                var key = cut >= 0 ? name[cut..] : name;
-                engines[key] = engines.GetValueOrDefault(key) + value;
-            });
-            if (!read)
+            _engines.Clear();
+            if (!ReadCountersLocked(_counter, _engineEach))
                 return null;
 
-            return engines.Count == 0 ? 0 : (int)Math.Round(Math.Clamp(engines.Values.Max(), 0, 100));
+            if (_engines.Count == 0)
+                return 0;
+
+            var busiest = 0d;
+            foreach (var load in _engines.Values)
+                busiest = Math.Max(busiest, load);
+
+            return (int)Math.Round(Math.Clamp(busiest, 0, 100));
         }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or AccessViolationException)
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
+            CloseQuery(ref _query, ref _counter);
             _gpuFailed = true;
             return null;
         }
+    }
+
+    /// <summary>Складывает загрузку всех процессов одного движка видеокарты.</summary>
+    private void AccumulateEngine(ReadOnlySpan<char> name, double value)
+    {
+        if (value <= 0)
+            return;
+
+        var cut = name.IndexOf("luid", StringComparison.OrdinalIgnoreCase);
+        var key = cut >= 0 ? name[cut..] : name;
+
+        // Строка заводится только для нового движка: дальше поиск идёт по срезу.
+        if (!_engineLookup.TryGetValue(key, out var sum))
+        {
+            _engines[key.ToString()] = value;
+            return;
+        }
+
+        _engineLookup[key] = sum + value;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PdhFmtCounterValue
+    {
+        public uint CStatus;
+        public double DoubleValue;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PdhFmtCounterValueItem
+    {
+        public IntPtr Name;
+        public PdhFmtCounterValue Value;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -246,72 +361,115 @@ public sealed class SystemStats : IDisposable
 /// <summary>
 /// Температура видеокарты из графического ядра Windows (D3DKMT) — тот же источник, что у
 /// диспетчера задач. Работает без прав администратора и без утилит производителя; встроенная
-/// графика температуру обычно не сообщает.
+/// и программная графика (WARP) температуру обычно не сообщает.
 /// </summary>
 public static class GpuThermal
 {
+    private const int AdapterTypeInfo = 15; // KMTQAITYPE_ADAPTERTYPE
     private const int AdapterPerfData = 62; // KMTQAITYPE_ADAPTERPERFDATA
     private const int PerfDataSize = 64;
     private const int TemperatureOffset = 56;
     private const int AdapterInfoSize = 20;
+    private const uint FlagRenderSupported = 0x01;
+    private const uint FlagSoftwareDevice = 0x04;
 
+    private static readonly object Gate = new();
+    private static IntPtr _listBuffer;
+    private static int _listCapacity;
     private static bool _failed;
 
     /// <summary>Самая горячая видеокарта, °C, либо null.</summary>
-    public static int? Read()
+    public static unsafe int? Read()
     {
         if (_failed)
             return null;
 
-        var list = IntPtr.Zero;
-        var data = IntPtr.Zero;
-        try
+        lock (Gate)
         {
-            // Первый вызов без буфера сообщает, на сколько адаптеров готовить место (с запасом,
-            // обычно несколько десятков), второй открывает их и возвращает настоящее число.
-            var request = new EnumAdapters();
-            if (D3DKMTEnumAdapters2(ref request) != 0 || request.Count == 0 || request.Count > 256)
+            if (_failed)
                 return null;
 
-            list = Marshal.AllocHGlobal((int)request.Count * AdapterInfoSize);
-            request.Adapters = list;
-            if (D3DKMTEnumAdapters2(ref request) != 0)
-                return null;
-
-            data = Marshal.AllocHGlobal(PerfDataSize);
-            uint hottest = 0;
-            for (var i = 0; i < request.Count; i++)
+            var openedCount = 0;
+            try
             {
-                var handle = (uint)Marshal.ReadInt32(list + i * AdapterInfoSize);
-                if (handle == 0)
-                    continue;
+                // Первый вызов без буфера сообщает, сколько адаптеров в системе; второй открывает их.
+                var request = new EnumAdapters();
+                if (D3DKMTEnumAdapters2(ref request) != 0 || request.Count == 0 || request.Count > 256)
+                    return null;
 
-                for (var offset = 0; offset < PerfDataSize; offset += 8)
-                    Marshal.WriteInt64(data, offset, 0);
+                var needed = (int)request.Count * AdapterInfoSize;
+                if (_listCapacity < needed)
+                {
+                    if (_listBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(_listBuffer);
+                    _listBuffer = Marshal.AllocHGlobal(needed);
+                    _listCapacity = needed;
+                }
 
-                var query = new QueryAdapterInfo { Adapter = handle, Type = AdapterPerfData, Data = data, Size = PerfDataSize };
-                if (D3DKMTQueryAdapterInfo(ref query) == 0)
-                    hottest = Math.Max(hottest, (uint)Marshal.ReadInt32(data + TemperatureOffset));
+                request.Adapters = _listBuffer;
+                if (D3DKMTEnumAdapters2(ref request) != 0)
+                    return null;
 
-                var close = new CloseAdapter { Adapter = handle };
-                D3DKMTCloseAdapter(ref close);
+                openedCount = (int)request.Count;
+                byte* perfBuffer = stackalloc byte[PerfDataSize];
+                uint adapterType = 0;
+                uint hottest = 0;
+
+                for (var i = 0; i < openedCount; i++)
+                {
+                    var handle = (uint)Marshal.ReadInt32(_listBuffer + i * AdapterInfoSize);
+                    if (handle == 0)
+                        continue;
+
+                    // Пропускаем программные (Microsoft Basic Render Driver / WARP) и не-рендер адаптеры.
+                    adapterType = 0;
+                    var typeQuery = new QueryAdapterInfo
+                    {
+                        Adapter = handle,
+                        Type = AdapterTypeInfo,
+                        Data = (IntPtr)(&adapterType),
+                        Size = sizeof(uint)
+                    };
+                    if (D3DKMTQueryAdapterInfo(ref typeQuery) == 0
+                        && ((adapterType & FlagSoftwareDevice) != 0 || (adapterType & FlagRenderSupported) == 0))
+                    {
+                        continue;
+                    }
+
+                    new Span<byte>(perfBuffer, PerfDataSize).Clear();
+                    var perfQuery = new QueryAdapterInfo
+                    {
+                        Adapter = handle,
+                        Type = AdapterPerfData,
+                        Data = (IntPtr)perfBuffer,
+                        Size = PerfDataSize
+                    };
+                    if (D3DKMTQueryAdapterInfo(ref perfQuery) == 0)
+                        hottest = Math.Max(hottest, *(uint*)(perfBuffer + TemperatureOffset));
+                }
+
+                // Значение в десятых долях градуса; ноль — драйвер температуру не сообщает.
+                var celsius = hottest / 10.0;
+                return celsius is >= 5 and <= 130 ? (int)Math.Round(celsius) : null;
             }
+            catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                _failed = true;
+                return null;
+            }
+            finally
+            {
+                // Гарантированно закрываем все открытые D3DKMT_HANDLE даже при исключении в середине цикла.
+                for (var i = 0; i < openedCount; i++)
+                {
+                    var handle = (uint)Marshal.ReadInt32(_listBuffer + i * AdapterInfoSize);
+                    if (handle == 0)
+                        continue;
 
-            // Значение в десятых долях градуса; ноль — драйвер температуру не сообщает.
-            var celsius = hottest / 10.0;
-            return celsius is >= 5 and <= 130 ? (int)Math.Round(celsius) : null;
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
-        {
-            _failed = true;
-            return null;
-        }
-        finally
-        {
-            if (list != IntPtr.Zero)
-                Marshal.FreeHGlobal(list);
-            if (data != IntPtr.Zero)
-                Marshal.FreeHGlobal(data);
+                    var close = new CloseAdapter { Adapter = handle };
+                    D3DKMTCloseAdapter(ref close);
+                }
+            }
         }
     }
 

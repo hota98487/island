@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Island.Core.Media;
 using Windows.Media.Control;
 using Windows.Storage.Streams;
@@ -10,6 +12,16 @@ namespace Island.Platform.Media;
 /// </summary>
 public sealed class SmtcSource : IMediaSource, IDisposable
 {
+    private static readonly (string Token, string Name)[] KnownApps =
+    [
+        ("spotify", "Spotify"), ("chrome", "Chrome"), ("msedge", "Edge"), ("firefox", "Firefox"),
+        ("opera", "Opera"), ("yandex", "Яндекс"), ("brave", "Brave"), ("aimp", "AIMP"),
+        ("vlc", "VLC"), ("foobar", "foobar2000"), ("zunemusic", "Медиаплеер"), ("applemusic", "Apple Music"),
+        ("itunes", "iTunes"), ("tidal", "TIDAL"), ("deezer", "Deezer"), ("musicbee", "MusicBee"),
+        ("winamp", "Winamp"), ("telegram", "Telegram"), ("vk", "VK")
+    ];
+
+    private readonly object _gate = new();
     private readonly SynchronizationContext? _ui = SynchronizationContext.Current;
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _session;
@@ -26,15 +38,22 @@ public sealed class SmtcSource : IMediaSource, IDisposable
     {
         try
         {
-            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-            _manager.CurrentSessionChanged += (_, _) => Post(PickSession);
-            _manager.SessionsChanged += (_, _) => Post(PickSession);
+            var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            lock (_gate)
+            {
+                if (_disposed)
+                    return;
+                _manager = manager;
+            }
+
+            manager.CurrentSessionChanged += OnCurrentSessionChanged;
+            manager.SessionsChanged += OnSessionsChanged;
             Post(PickSession);
         }
         catch (Exception ex)
         {
-            // На редакциях без медиаслужбы менеджер недоступен — остаются AIMP и Winamp.
-            System.Diagnostics.Debug.WriteLine(ex);
+            // На редакциях без медиаслужбы менеджер недоступен — остаются классические плееры.
+            Debug.WriteLine(ex);
         }
     }
 
@@ -48,13 +67,42 @@ public sealed class SmtcSource : IMediaSource, IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        Detach();
+        GlobalSystemMediaTransportControlsSessionManager? manager;
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            manager = _manager;
+            _manager = null;
+            session = _session;
+            _session = null;
+            _coverKey = "";
+            _cover = null;
+        }
+
+        if (manager is not null)
+        {
+            try
+            {
+                manager.CurrentSessionChanged -= OnCurrentSessionChanged;
+                manager.SessionsChanged -= OnSessionsChanged;
+            }
+            catch (COMException)
+            {
+            }
+        }
+
+        UnsubscribeSession(session);
     }
 
     private async Task Run(Func<GlobalSystemMediaTransportControlsSession, Task<bool>> action)
     {
-        var session = _session;
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_gate)
+            session = _session;
         if (session is null)
             return;
 
@@ -64,44 +112,70 @@ public sealed class SmtcSource : IMediaSource, IDisposable
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
         }
     }
+
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
+        => Post(PickSession);
+
+    private void OnSessionsChanged(GlobalSystemMediaTransportControlsSessionManager sender, SessionsChangedEventArgs args)
+        => Post(PickSession);
 
     /// <summary>Играющий сеанс важнее «текущего» по мнению системы: пауза в браузере не должна прятать Spotify.</summary>
     private void PickSession()
     {
-        if (_disposed || _manager is null)
-            return;
+        GlobalSystemMediaTransportControlsSessionManager? manager;
+        GlobalSystemMediaTransportControlsSession? existing;
+        lock (_gate)
+        {
+            if (_disposed || _manager is null)
+                return;
+            manager = _manager;
+            existing = _session;
+        }
 
         GlobalSystemMediaTransportControlsSession? chosen = null;
         try
         {
-            var sessions = _manager.GetSessions();
-            foreach (var session in sessions)
+            var sessions = manager.GetSessions();
+            foreach (var candidate in sessions)
             {
-                if (session.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                if (candidate.GetPlaybackInfo()?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
                 {
-                    chosen = session;
+                    chosen = candidate;
                     break;
                 }
             }
 
-            chosen ??= _manager.GetCurrentSession() ?? sessions.FirstOrDefault();
+            chosen ??= manager.GetCurrentSession() ?? sessions.FirstOrDefault();
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
         }
 
-        if (chosen is not null && _session is not null && chosen.SourceAppUserModelId == _session.SourceAppUserModelId)
+        // Сравниваем сам объект сеанса (идентичность COM-сеанса), а не только AUMID,
+        // чтобы перезапущенный плеер не застревал на мёртвом сеансе.
+        if (chosen is not null && existing is not null && Equals(chosen, existing))
         {
             RequestRefresh(reloadCover: false);
             return;
         }
 
-        Detach();
-        _session = chosen;
+        GlobalSystemMediaTransportControlsSession? previous;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            previous = _session;
+            _session = chosen;
+            _coverKey = "";
+            _cover = null;
+        }
+
+        UnsubscribeSession(previous);
+
         if (chosen is null)
         {
             Interlocked.Increment(ref _generation);
@@ -115,15 +189,20 @@ public sealed class SmtcSource : IMediaSource, IDisposable
         RequestRefresh(reloadCover: true);
     }
 
-    private void Detach()
+    private void UnsubscribeSession(GlobalSystemMediaTransportControlsSession? session)
     {
-        if (_session is null)
+        if (session is null)
             return;
 
-        _session.MediaPropertiesChanged -= OnMediaChanged;
-        _session.PlaybackInfoChanged -= OnPlaybackChanged;
-        _session.TimelinePropertiesChanged -= OnTimelineChanged;
-        _session = null;
+        try
+        {
+            session.MediaPropertiesChanged -= OnMediaChanged;
+            session.PlaybackInfoChanged -= OnPlaybackChanged;
+            session.TimelinePropertiesChanged -= OnTimelineChanged;
+        }
+        catch (COMException)
+        {
+        }
     }
 
     private void OnMediaChanged(GlobalSystemMediaTransportControlsSession sender, MediaPropertiesChangedEventArgs args)
@@ -136,8 +215,67 @@ public sealed class SmtcSource : IMediaSource, IDisposable
         Post(PickSession);
     }
 
+    /// <summary>
+    /// Тик шкалы времени: обновляет только позицию/длительность и статус, не дёргая
+    /// тяжёлый TryGetMediaPropertiesAsync и не отменяя идущую загрузку обложки.
+    /// </summary>
     private void OnTimelineChanged(GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
-        => RequestRefresh(reloadCover: false);
+    {
+        MediaSnapshot? current;
+        lock (_gate)
+        {
+            if (_disposed || !Equals(_session, sender))
+                return;
+            current = Current;
+        }
+
+        if (current is null)
+        {
+            RequestRefresh(reloadCover: false);
+            return;
+        }
+
+        try
+        {
+            var timeline = sender.GetTimelineProperties();
+            var playback = sender.GetPlaybackInfo();
+            var duration = timeline.EndTime - timeline.StartTime;
+            var updated = current with
+            {
+                Duration = duration > TimeSpan.Zero ? duration : TimeSpan.Zero,
+                Position = timeline.Position - timeline.StartTime,
+                PositionStamp = NormalizeStamp(timeline.LastUpdatedTime.UtcDateTime),
+                Rate = playback?.PlaybackRate is { } rate && rate > 0 ? rate : 1,
+                IsPlaying = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
+                CanSeek = playback?.Controls?.IsPlaybackPositionEnabled == true && duration > TimeSpan.Zero
+            };
+
+            Post(() =>
+            {
+                MediaSnapshot? toPublish = null;
+                lock (_gate)
+                {
+                    if (_disposed || !Equals(_session, sender))
+                        return;
+                    // Если трек уже сменился — отбрасываем устаревший тик.
+                    if (Current is not null && Current.TrackKey != updated.TrackKey)
+                        return;
+                    // Сохраняем обложку, если она успела догрузиться параллельно.
+                    toPublish = updated.Cover is null && Current?.Cover is not null
+                        ? updated with { Cover = Current.Cover }
+                        : updated;
+                    Current = toPublish;
+                }
+
+                if (toPublish is not null)
+                    Changed?.Invoke();
+            });
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine(ex);
+        }
+    }
 
     private void RequestRefresh(bool reloadCover)
     {
@@ -147,7 +285,14 @@ public sealed class SmtcSource : IMediaSource, IDisposable
 
     private async Task RefreshAsync(int generation, bool reloadCover)
     {
-        var session = _session;
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            session = _session;
+        }
+
         if (session is null)
             return;
 
@@ -166,28 +311,50 @@ public sealed class SmtcSource : IMediaSource, IDisposable
             var album = properties?.AlbumTitle ?? "";
             var key = $"{session.SourceAppUserModelId}|{artist}|{title}|{album}";
 
-            if (key != _coverKey)
+            byte[]? cover;
+            bool needCover;
+            lock (_gate)
             {
-                _coverKey = key;
-                _cover = null;
-                reloadCover = true;
+                if (_disposed || !Equals(_session, session))
+                    return;
+
+                var keyChanged = key != _coverKey;
+                if (keyChanged)
+                {
+                    _cover = null;
+                    // Не записываем _coverKey заранее — иначе отменённая загрузка оставит Cover == null навсегда.
+                    _coverKey = "";
+                }
+
+                cover = _cover;
+                needCover = (reloadCover || keyChanged || cover is null) && properties?.Thumbnail is not null;
             }
 
-            if (reloadCover && properties?.Thumbnail is { } thumbnail)
+            if (needCover && properties?.Thumbnail is { } thumbnail)
             {
                 var bytes = await ReadAsync(thumbnail);
                 if (generation != Volatile.Read(ref _generation))
                     return;
-                if (bytes is not null)
-                    _cover = bytes;
+
+                lock (_gate)
+                {
+                    if (_disposed || !Equals(_session, session))
+                        return;
+
+                    if (bytes is not null)
+                    {
+                        _cover = bytes;
+                        _coverKey = key;
+                        cover = bytes;
+                    }
+                    else
+                    {
+                        cover = _cover;
+                    }
+                }
             }
 
             var duration = timeline.EndTime - timeline.StartTime;
-            var stamp = timeline.LastUpdatedTime.UtcDateTime;
-            // Часть плееров не обновляет метку времени — тогда считаем от текущего момента.
-            if (stamp.Year < 2000 || stamp > DateTime.UtcNow.AddSeconds(2))
-                stamp = DateTime.UtcNow;
-
             var snapshot = new MediaSnapshot
             {
                 SourceId = "smtc:" + session.SourceAppUserModelId,
@@ -197,11 +364,11 @@ public sealed class SmtcSource : IMediaSource, IDisposable
                 Album = album,
                 Duration = duration > TimeSpan.Zero ? duration : TimeSpan.Zero,
                 Position = timeline.Position - timeline.StartTime,
-                PositionStamp = stamp,
+                PositionStamp = NormalizeStamp(timeline.LastUpdatedTime.UtcDateTime),
                 Rate = playback?.PlaybackRate is { } rate && rate > 0 ? rate : 1,
                 IsPlaying = playback?.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing,
                 CanSeek = playback?.Controls?.IsPlaybackPositionEnabled == true && duration > TimeSpan.Zero,
-                Cover = _cover
+                Cover = cover
             };
 
             Post(() =>
@@ -212,16 +379,25 @@ public sealed class SmtcSource : IMediaSource, IDisposable
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
         }
+    }
+
+    private static DateTime NormalizeStamp(DateTime stamp)
+    {
+        // Часть плееров не обновляет метку времени — тогда считаем от текущего момента.
+        return stamp.Year < 2000 || stamp > DateTime.UtcNow.AddSeconds(2) ? DateTime.UtcNow : stamp;
     }
 
     private void Publish(MediaSnapshot? snapshot)
     {
-        if (_disposed)
-            return;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            Current = snapshot;
+        }
 
-        Current = snapshot;
         Changed?.Invoke();
     }
 
@@ -241,15 +417,18 @@ public sealed class SmtcSource : IMediaSource, IDisposable
             if (stream.Size == 0 || stream.Size > 12 * 1024 * 1024)
                 return null;
 
-            var bytes = new byte[stream.Size];
             using var reader = new DataReader(stream);
-            await reader.LoadAsync((uint)stream.Size);
+            var loaded = await reader.LoadAsync((uint)stream.Size);
+            if (loaded == 0)
+                return null;
+
+            var bytes = new byte[loaded];
             reader.ReadBytes(bytes);
             return bytes;
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
             return null;
         }
     }
@@ -260,15 +439,7 @@ public sealed class SmtcSource : IMediaSource, IDisposable
             return "";
 
         var lower = appId.ToLowerInvariant();
-        (string Token, string Name)[] known =
-        [
-            ("spotify", "Spotify"), ("chrome", "Chrome"), ("msedge", "Edge"), ("firefox", "Firefox"),
-            ("opera", "Opera"), ("yandex", "Яндекс"), ("brave", "Brave"), ("aimp", "AIMP"),
-            ("vlc", "VLC"), ("foobar", "foobar2000"), ("zunemusic", "Медиаплеер"), ("applemusic", "Apple Music"),
-            ("itunes", "iTunes"), ("tidal", "TIDAL"), ("deezer", "Deezer"), ("musicbee", "MusicBee"),
-            ("winamp", "Winamp"), ("telegram", "Telegram"), ("vk", "VK")
-        ];
-        foreach (var (token, name) in known)
+        foreach (var (token, name) in KnownApps)
         {
             if (lower.Contains(token))
                 return name;

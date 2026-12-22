@@ -1,14 +1,73 @@
 using System.Text;
 using Island.Platform.Storage;
+using Microsoft.Data.Sqlite;
 
 namespace Island.Platform.Shelf;
 
-/// <summary>Запись полки. <see cref="Owned"/> — файл создан самим островом (текст, картинка, ссылка) и лежит в его папке.</summary>
+/// <summary>
+/// Запись полки. <see cref="Owned"/> — файл создан самим островом (текст, картинка, ссылка) и лежит в его папке.
+/// Признаки <see cref="IsFolder"/> и <see cref="Exists"/> вычисляются однократно, чтобы не дёргать диск на каждом обращении UI.
+/// </summary>
 public sealed record ShelfItem(long Id, string Path, string Name, bool Owned, DateTime Added)
 {
-    public bool IsFolder => Directory.Exists(Path);
+    private bool? _isFolder;
+    private bool? _exists;
 
-    public bool Exists => File.Exists(Path) || Directory.Exists(Path);
+    internal ShelfItem(long id, string path, string name, bool owned, DateTime added, bool isFolder, bool exists)
+        : this(id, path, name, owned, added)
+    {
+        _isFolder = isFolder;
+        _exists = exists;
+    }
+
+    public bool IsFolder
+    {
+        get
+        {
+            EnsureProbed();
+            return _isFolder!.Value;
+        }
+    }
+
+    public bool Exists
+    {
+        get
+        {
+            EnsureProbed();
+            return _exists!.Value;
+        }
+    }
+
+    /// <summary>Обновляет кэшированное состояние существования файла на диске.</summary>
+    public bool CheckExistsNow()
+    {
+        (_isFolder, _exists) = Probe(Path);
+        return _exists.Value;
+    }
+
+    private void EnsureProbed()
+    {
+        if (_exists is not null)
+            return;
+        (_isFolder, _exists) = Probe(Path);
+    }
+
+    internal static (bool IsFolder, bool Exists) Probe(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return (false, false);
+
+        try
+        {
+            if (Directory.Exists(path))
+                return (true, true);
+            return (false, File.Exists(path));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return (false, false);
+        }
+    }
 }
 
 /// <summary>
@@ -18,6 +77,16 @@ public sealed record ShelfItem(long Id, string Path, string Name, bool Owned, Da
 /// </summary>
 public sealed class ShelfStore
 {
+    private const int MaxFileNameLength = 100;
+    private const int MaxImageBytes = 32 * 1024 * 1024;
+
+    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
     private readonly IslandDatabase _database;
     private readonly string _folder;
 
@@ -32,18 +101,29 @@ public sealed class ShelfStore
 
     public IReadOnlyList<ShelfItem> List()
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText = "SELECT id, path, name, owned, added FROM shelf ORDER BY added DESC, id DESC";
-        var list = new List<ShelfItem>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        var raw = new List<(long Id, string Path, string Name, bool Owned, DateTime Added)>();
+        lock (_database.SyncRoot)
         {
-            list.Add(new ShelfItem(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetInt64(3) == 1,
-                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)).LocalDateTime));
+            using var command = _database.Connection.CreateCommand();
+            command.CommandText = "SELECT id, path, name, owned, added FROM shelf ORDER BY added DESC, id DESC";
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                raw.Add((
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetInt64(3) == 1,
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)).LocalDateTime));
+            }
+        }
+
+        // Проверяем диск один раз при сборке списка и вне блокировки SQLite.
+        var list = new List<ShelfItem>(raw.Count);
+        foreach (var row in raw)
+        {
+            var (isFolder, exists) = ShelfItem.Probe(row.Path);
+            list.Add(new ShelfItem(row.Id, row.Path, row.Name, row.Owned, row.Added, isFolder, exists));
         }
 
         return list;
@@ -52,20 +132,27 @@ public sealed class ShelfStore
     /// <summary>Кладёт на полку файл или папку по ссылке. Повтор того же пути не создаёт дубль.</summary>
     public void AddPath(string path)
     {
-        if (!File.Exists(path) && !Directory.Exists(path))
+        if (string.IsNullOrWhiteSpace(path) || (!File.Exists(path) && !Directory.Exists(path)))
             return;
 
-        using (var probe = _database.Connection.CreateCommand())
+        var inserted = false;
+        lock (_database.SyncRoot)
         {
-            probe.CommandText = "SELECT COUNT(*) FROM shelf WHERE path = $path COLLATE NOCASE";
-            probe.Parameters.AddWithValue("$path", path);
-            if (Convert.ToInt32(probe.ExecuteScalar() ?? 0) > 0)
-                return;
+            using (var probe = _database.Connection.CreateCommand())
+            {
+                probe.CommandText = "SELECT COUNT(*) FROM shelf WHERE path = $path COLLATE NOCASE";
+                probe.Parameters.AddWithValue("$path", path);
+                if (Convert.ToInt32(probe.ExecuteScalar() ?? 0) > 0)
+                    return;
+            }
+
+            var name = System.IO.Path.GetFileName(path.TrimEnd('\\', '/'));
+            InsertUnlocked(path, name.Length == 0 ? path : name, owned: false, tx: null);
+            inserted = true;
         }
 
-        var name = System.IO.Path.GetFileName(path.TrimEnd('\\', '/'));
-        Insert(path, name.Length == 0 ? path : name, owned: false);
-        Changed?.Invoke();
+        if (inserted)
+            Changed?.Invoke();
     }
 
     public void AddText(string text)
@@ -77,65 +164,103 @@ public sealed class ShelfStore
         var name = Sanitize(first.Length > 40 ? first[..40] : first) + ".txt";
         var path = Unique(name);
         File.WriteAllText(path, text, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
-        Insert(path, name, owned: true);
+        lock (_database.SyncRoot)
+            InsertUnlocked(path, name, owned: true, tx: null);
         Changed?.Invoke();
     }
 
     public void AddLink(string url)
     {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
+        if (string.IsNullOrWhiteSpace(url))
+            return;
+
+        var trimmed = url.Trim();
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            return;
+
+        // Разрешаем строго http/https — file://, ms-msdt:, javascript: и прочие схемы отвергаются.
+        if (!uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        var safeUri = uri.AbsoluteUri;
+        if (safeUri.Contains('\r') || safeUri.Contains('\n'))
             return;
 
         var name = Sanitize(uri.Host + uri.AbsolutePath.TrimEnd('/').Replace('/', '-')) + ".url";
         var path = Unique(name);
-        File.WriteAllText(path, $"[InternetShortcut]\r\nURL={uri.AbsoluteUri}\r\n");
-        Insert(path, name, owned: true);
+        File.WriteAllText(path, $"[InternetShortcut]\r\nURL={safeUri}\r\n");
+        lock (_database.SyncRoot)
+            InsertUnlocked(path, name, owned: true, tx: null);
         Changed?.Invoke();
     }
 
     public void AddImage(byte[] png)
     {
-        if (png.Length == 0)
+        if (png.Length == 0 || png.Length > MaxImageBytes)
             return;
 
         var name = $"Картинка {DateTime.Now:dd.MM HH-mm-ss}.png";
         var path = Unique(name);
         File.WriteAllBytes(path, png);
-        Insert(path, name, owned: true);
+        lock (_database.SyncRoot)
+            InsertUnlocked(path, name, owned: true, tx: null);
         Changed?.Invoke();
     }
 
     public void Remove(ShelfItem item)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText = "DELETE FROM shelf WHERE id = $id";
-        command.Parameters.AddWithValue("$id", item.Id);
-        command.ExecuteNonQuery();
+        lock (_database.SyncRoot)
+        {
+            using var command = _database.Connection.CreateCommand();
+            command.CommandText = "DELETE FROM shelf WHERE id = $id";
+            command.Parameters.AddWithValue("$id", item.Id);
+            command.ExecuteNonQuery();
+        }
 
         if (item.Owned)
-        {
-            try
-            {
-                if (File.Exists(item.Path))
-                    File.Delete(item.Path);
-            }
-            catch (IOException)
-            {
-            }
-        }
+            TryDeleteFile(item.Path);
 
         Changed?.Invoke();
     }
 
     public void Clear()
     {
-        foreach (var item in List())
-            Remove(item);
+        var ownedFiles = new List<string>();
+        var deleted = 0;
+        lock (_database.SyncRoot)
+        {
+            using var tx = _database.Connection.BeginTransaction();
+            using (var select = _database.Connection.CreateCommand())
+            {
+                select.Transaction = tx;
+                select.CommandText = "SELECT path FROM shelf WHERE owned = 1";
+                using var reader = select.ExecuteReader();
+                while (reader.Read())
+                    ownedFiles.Add(reader.GetString(0));
+            }
+
+            using (var clear = _database.Connection.CreateCommand())
+            {
+                clear.Transaction = tx;
+                clear.CommandText = "DELETE FROM shelf";
+                deleted = clear.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+        }
+
+        foreach (var file in ownedFiles)
+            TryDeleteFile(file);
+
+        if (deleted > 0 || ownedFiles.Count > 0)
+            Changed?.Invoke();
     }
 
-    private void Insert(string path, string name, bool owned)
+    private void InsertUnlocked(string path, string name, bool owned, SqliteTransaction? tx)
     {
         using var command = _database.Connection.CreateCommand();
+        command.Transaction = tx;
         command.CommandText = "INSERT INTO shelf (path, name, owned, added) VALUES ($path, $name, $owned, $added)";
         command.Parameters.AddWithValue("$path", path);
         command.Parameters.AddWithValue("$name", name);
@@ -147,34 +272,78 @@ public sealed class ShelfStore
     /// <summary>Файлы, которые прототип копировал в папку полки, становятся записями базы.</summary>
     private void AdoptLooseFiles()
     {
-        var known = List().Select(item => item.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in Directory.EnumerateFiles(_folder))
+        if (!Directory.Exists(_folder))
+            return;
+
+        string[] diskFiles;
+        try
         {
-            if (known.Contains(path))
-                continue;
+            diskFiles = Directory.GetFiles(_folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
 
-            var file = System.IO.Path.GetFileName(path);
-            if (file.EndsWith(".link", StringComparison.OrdinalIgnoreCase))
+        if (diskFiles.Length == 0)
+            return;
+
+        var linksToDelete = new List<string>();
+        var addedAny = false;
+        lock (_database.SyncRoot)
+        {
+            var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var select = _database.Connection.CreateCommand())
             {
-                // Прототип писал путь к большому файлу в «.link» — превращаем обратно в ссылку.
-                try
-                {
-                    var target = File.ReadAllText(path).Trim();
-                    if (File.Exists(target) || Directory.Exists(target))
-                        Insert(target, System.IO.Path.GetFileName(target), owned: false);
-                    File.Delete(path);
-                }
-                catch (IOException)
-                {
-                }
-
-                continue;
+                select.CommandText = "SELECT path FROM shelf";
+                using var reader = select.ExecuteReader();
+                while (reader.Read())
+                    known.Add(reader.GetString(0));
             }
 
-            var split = file.IndexOf('_');
-            var name = split == 32 ? file[(split + 1)..] : file;
-            Insert(path, name, owned: true);
+            using var tx = _database.Connection.BeginTransaction();
+            foreach (var path in diskFiles)
+            {
+                if (known.Contains(path))
+                    continue;
+
+                var file = System.IO.Path.GetFileName(path);
+                if (file.EndsWith(".link", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Прототип писал путь к большому файлу в «.link» — превращаем обратно в ссылку.
+                    try
+                    {
+                        var target = File.ReadAllText(path).Trim();
+                        if ((File.Exists(target) || Directory.Exists(target)) && known.Add(target))
+                        {
+                            InsertUnlocked(target, System.IO.Path.GetFileName(target), owned: false, tx);
+                            addedAny = true;
+                        }
+
+                        linksToDelete.Add(path);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+
+                    continue;
+                }
+
+                var split = file.IndexOf('_');
+                var name = split == 32 ? file[(split + 1)..] : file;
+                InsertUnlocked(path, name, owned: true, tx);
+                known.Add(path);
+                addedAny = true;
+            }
+
+            tx.Commit();
         }
+
+        foreach (var link in linksToDelete)
+            TryDeleteFile(link);
+
+        if (addedAny)
+            Changed?.Invoke();
     }
 
     private string Unique(string name)
@@ -190,7 +359,30 @@ public sealed class ShelfStore
     private static string Sanitize(string name)
     {
         var invalid = System.IO.Path.GetInvalidFileNameChars();
-        var clean = new string(name.Select(c => invalid.Contains(c) ? ' ' : c).ToArray()).Trim(' ', '.');
-        return clean.Length == 0 ? "Текст" : clean;
+        var clean = new string(name.Select(c => c < 32 || invalid.Contains(c) ? ' ' : c).ToArray()).Trim(' ', '.');
+        if (clean.Length > MaxFileNameLength)
+            clean = clean[..MaxFileNameLength].TrimEnd(' ', '.');
+        if (clean.Length == 0)
+            return "Текст";
+
+        // Зарезервированные имена устройств Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9) недопустимы как имя файла.
+        var dot = clean.IndexOf('.');
+        var stem = dot >= 0 ? clean[..dot] : clean;
+        if (ReservedDeviceNames.Contains(stem))
+            clean = "_" + clean;
+
+        return clean;
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 }

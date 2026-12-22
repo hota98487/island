@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -57,8 +57,6 @@ public partial class IslandWindow : Window
     private readonly LiquidEdge _edge = new();
     private readonly Vec2[] _points = new Vec2[IslandOutline.PointCount];
     private readonly Point[] _polyline = new Point[IslandOutline.PointCount - 1];
-    private readonly Point[] _upper = new Point[IslandOutline.PointCount - IslandOutline.TopLeftStart + IslandOutline.RightSideStart + 2];
-    private readonly Point[] _lower = new Point[IslandOutline.LeftSideStart - IslandOutline.BottomRightStart + 2];
     private readonly RectangleGeometry _clip = new();
     private readonly RectangleGeometry _shadow = new();
     private readonly double[] _wave = new double[LiquidEdge.Nodes];
@@ -67,7 +65,7 @@ public partial class IslandWindow : Window
     private readonly DispatcherTimer _timer = new(DispatcherPriority.Render);
     private readonly Queue<ToastInfo> _toasts = new();
     private readonly CompactView _compact;
-    private readonly PanelView _panel;
+    private PanelView? _panel;
 
     private Loop _loop = Loop.Idle;
     private bool _renderingHooked;
@@ -91,7 +89,10 @@ public partial class IslandWindow : Window
     private double _drawnHeight = double.NaN;
     private double _drawnRadius = double.NaN;
     private bool _drawnLive;
-    private bool _drawnWhole;
+    private bool _light;
+    private TimeSpan _lastRenderingTime;
+    private double _lastActive;
+    private bool _staticPanel;
     private double _dpiScale = 1;
     private double _hostHeight = SmallHeight;
 
@@ -104,8 +105,11 @@ public partial class IslandWindow : Window
     private IntPtr _previousForeground;
     private BitmapCache? _panelCache;
     private Point _lastCursor;
+    private double _lastBeatSample;
     private readonly BeatDetector _beat = new();
-    private readonly int[] _shape = new int[IslandOutline.PointCount * 2];
+
+    /// <summary>Когда можно снова спросить уровень звука без музыки: в тишине не чаще 2,5 раз в секунду.</summary>
+    private double _nextPeakProbe;
     private bool _glass;
     private double _pillScale = 1;
     private bool _gesture;
@@ -122,16 +126,14 @@ public partial class IslandWindow : Window
         InitializeComponent();
         Width = HostWidth;
         Height = SmallHeight;
-        BodyPath.Fill = _fill;
-        BodyEdge.Fill = _fill;
+        Body.Fill = _fill;
         ShadowPath.Data = _shadow;
         Face.Clip = _clip;
 
         Actions = new IslandActions(services, this);
         _compact = new CompactView(services);
-        _panel = new PanelView(services, this, Actions);
         CompactHost.Children.Add(_compact);
-        PanelHost.Children.Add(_panel);
+        _compact.SetPowerSaving(services.PowerSaving);
 
         CompactHost.MouseLeftButtonDown += OnPillClick;
         PreviewMouseLeftButtonDown += OnGestureDown;
@@ -150,12 +152,15 @@ public partial class IslandWindow : Window
         services.Settings.Changed += ApplySettings;
         _timer.Tick += (_, _) =>
         {
-            // В энергосбережении быстрые кадры тоже идут от таймера, а не от каждого кадра монитора.
-            if (_loop != Loop.Fast || _services.PowerSaving)
+            // В быстром цикле кадры ведёт монитор; таймер лишь страж на случай, если отрисовка остановилась.
+            // В энергосбережении быстрые кадры идут от таймера, а не от каждого кадра монитора.
+            if (_loop != Loop.Fast || _services.PowerSaving || _clock.Elapsed.TotalSeconds - _lastFrame > 0.15)
                 Frame();
         };
         services.PowerSavingChanged += () =>
         {
+            _compact.SetPowerSaving(services.PowerSaving);
+            _panel?.SetPowerSaving(services.PowerSaving);
             var loop = _loop;
             _loop = (Loop)(-1);
             SetLoop(loop);
@@ -195,8 +200,18 @@ public partial class IslandWindow : Window
 
     private void OnRendering(object? sender, EventArgs e)
     {
-        if (_loop == Loop.Fast)
-            Frame();
+        if (_loop != Loop.Fast || e is not RenderingEventArgs args)
+            return;
+
+        // WPF может позвать дважды за один кадр, а на мониторах 240 Гц кадры идут чаще, чем нужно глазу:
+        // пропускаем повтор и ограничиваем частоту примерно 160 кадрами в секунду.
+        if (args.RenderingTime == _lastRenderingTime)
+            return;
+        if (_lastRenderingTime != default && (args.RenderingTime - _lastRenderingTime).TotalSeconds < 0.006)
+            return;
+
+        _lastRenderingTime = args.RenderingTime;
+        Frame();
     }
 
     private void Frame()
@@ -253,6 +268,13 @@ public partial class IslandWindow : Window
         var expanded = _state.Mode == IslandMode.Expanded;
         var dragging = now < _dragOverUntil;
         var inside = distance <= 0 || _forceHover || dragging;
+
+        // Перетаскивание закончилось (DragOver давно не приходит) — баннер «Отпустите» не должен залипнуть.
+        if (_dragOverUntil > 0 && !dragging)
+        {
+            _dragOverUntil = 0;
+            _panel?.ShowDropHint(false);
+        }
         var summon = Options.EdgeSummon && AtTopEdge(cursorPx, width);
 
         // Пока по пилюле ведут жест, наведение её не раскрывает.
@@ -271,31 +293,57 @@ public partial class IslandWindow : Window
 
         _motion.SetMode(_state.Mode);
         _motion.SetPillWidth(_compact.DesiredPillWidth * _pillScale);
-        _motion.SetPanelHeight(_panel.DesiredHeight, MaxPanelHeight());
+        if (expanded || _panel is not null)
+            _motion.SetPanelHeight(Panel.DesiredHeight, MaxPanelHeight());
         FitHost(expanded);
 
         // Громкость музыки ведёт персонажа, эквалайзер и высоту фоновой волны.
         var playing = _services.NowPlaying?.IsPlaying == true;
-        var peak = !playing ? 0 : _services.Demo ? 0.35 + 0.3 * Math.Sin(now * 7.3) * Math.Sin(now * 2.1) : _services.Volume.Peak();
+        var shaker = Options.BeatPulse && Options.LiquidWave && !_services.PowerSaving;
+
+        // Опрос уровня звука — это обращение к звуковой службе. Пока играет трек, уровень нужен
+        // каждый кадр, иначе рябь и эквалайзер идут рывками. В тишине он не нужен вовсе, поэтому
+        // без музыки остров лишь изредка прислушивается: звук, о котором плеер не сообщил
+        // (игра, видео без SMTC), всё равно раскачает кромку, просто с небольшой задержкой.
+        var wantLevel = playing || (shaker && now >= _nextPeakProbe);
+        var peak = 0d;
+        if (_services.Demo)
+        {
+            peak = 0.15 + 0.8 * Math.Pow(Math.Max(0, Math.Cos(now * Math.Tau * 2)), 8);
+        }
+        else if (wantLevel)
+        {
+            peak = _services.Volume.Peak();
+            _nextPeakProbe = now + (peak > 0.002 ? 0.05 : 0.4);
+        }
+
         _level += (peak - _level) * Math.Min(1, dt * 18);
 
         // Удар в музыке — короткий выгиб нижней кромки: пилюля пульсирует в такт.
-        if (!playing)
+        if (shaker && _beat.Step(peak, Math.Clamp(now - _lastBeatSample, 0, 0.25)))
+            _edge.Beat(_beat.Strength * Options.BeatStrength);
+        else if (!shaker)
             _beat.Reset();
-        else if (Options.BeatPulse && Options.LiquidWave && !_services.PowerSaving && _beat.Step(peak, dt))
-            _edge.Beat(_beat.Strength);
+        _lastBeatSample = now;
 
         var near = distance < IslandOutline.Influence;
         var hasActivity = _services.Hub.Active.Count > 0 || _toast is not null;
+
+        // Открытая панель, в которой ничего не происходит 2,5 секунды, перестаёт качать кромку:
+        // иначе читающий текст пользователь держал бы окно на вечных 30 кадрах в секунду.
+        if (cursorMoved || !_motion.IsSettled || playing || hasActivity || dragging || _gesture || !expanded)
+            _lastActive = now;
+        _staticPanel = expanded && now - _lastActive > 2.5;
+
         _edge.AmbientTarget = !Options.LiquidWave || _services.PowerSaving
             ? 0
             : expanded
-                ? 0.65
+                ? _staticPanel ? 0 : 0.65
                 : playing
                     ? 0.9
-                    : (near || hasActivity || _forceHover || Options.LiquidWave && distance < 320)
+                    : (near || hasActivity || _forceHover)
                         ? 0.45
-                        : 0.22;
+                        : 0;
         _edge.Loudness = _level;
         if (inside && !_wasInside && !expanded && !_forceHover)
             _edge.Kick(Math.Clamp((relX + width / 2) / width, 0, 1), 68);
@@ -312,13 +360,13 @@ public partial class IslandWindow : Window
         UpdateContent(open);
 
         _compact.Tick(cursor, _level, playing, dt, open < 0.5);
-        _panel.Tick(cursor, _level, playing, dt, _panelVisible);
+        _panel?.Tick(cursor, _level, playing, dt, _panelVisible);
         UpdateToast(now);
 
         var fast = !_motion.IsSettled || _edge.IsRippling || (pull > 0 && cursorMoved);
         // Курсор рядом — опрашиваем его чаще, чтобы панель откликалась на наведение без задержки.
         // Сама отрисовка при этом не идёт: контур не меняется.
-        var ambient = _panelVisible || _edge.IsActive || _compact.NeedsFrames || _toast is not null || distance < 260;
+        var ambient = (shaker && (playing || _level > 0.02)) || (_panelVisible && !_staticPanel) || _edge.IsActive || _compact.NeedsFrames || _toast is not null || distance < 190;
         SetLoop(fast ? Loop.Fast : ambient ? Loop.Ambient : Loop.Idle);
     }
 
@@ -362,7 +410,8 @@ public partial class IslandWindow : Window
         {
             Loop.Idle => saving ? 250 : 120,
             Loop.Ambient => saving ? 66 : 33,
-            _ => saving ? 22 : 33
+            // Без энергосбережения кадры ведёт монитор, таймер только сторожит (см. его обработчик).
+            _ => saving ? 22 : 200
         });
         if (!_timer.IsEnabled)
             _timer.Start();
@@ -400,11 +449,16 @@ public partial class IslandWindow : Window
 
         if (Options.FollowCursorMonitor && _state.Mode == IslandMode.Collapsed && !Offscreen)
         {
+            // Пока курсор над своим монитором, перечислять экраны незачем.
             var point = MonitorLayout.CursorPhysical();
-            var under = ScreenCapture.MonitorAtCursor();
-            var centre = WindowLeft(under) + CenterX(_motion.PillWidthTarget) * under.Scale;
-            if (under.Handle != _home.Handle && point.Y <= under.Top + 10 * under.Scale && Math.Abs(point.X - centre) < 220 * under.Scale)
-                _home = under;
+            var onHome = point.X >= _home.Left && point.X < _home.Left + _home.Width && point.Y >= _home.Top && point.Y < _home.Top + _home.Height;
+            if (!onHome)
+            {
+                var under = ScreenCapture.MonitorAtCursor();
+                var centre = WindowLeft(under) + CenterX(_motion.PillWidthTarget) * under.Scale;
+                if (under.Handle != _home.Handle && point.Y <= under.Top + 10 * under.Scale && Math.Abs(point.X - centre) < 220 * under.Scale)
+                    _home = under;
+            }
         }
 
         Place();
@@ -492,24 +546,25 @@ public partial class IslandWindow : Window
             if (Math.Abs(Canvas.GetLeft(CompactHost) - compactLeft) > 0.05)
                 Canvas.SetLeft(CompactHost, compactLeft);
 
-            // Обрезка содержимого и тень — простые скруглённые прямоугольники:
-            // они меняются только вместе с размером, а не с каждой волной.
+            // Обрезка содержимого — простой скруглённый прямоугольник: он меняется только вместе с размером.
+            // Тень рисуется в масштабе 0.25× (размытие 8.5 px и апскейл 4×): визуально то же, но в 16 раз меньше пикселей.
             var box = new Rect(originX - width / 2, BodyTop, width, height);
             _clip.Rect = box;
             _clip.RadiusX = radius;
             _clip.RadiusY = radius;
-            _shadow.Rect = box;
-            _shadow.RadiusX = radius;
-            _shadow.RadiusY = radius;
+            _shadow.Rect = new Rect(box.X / 4, (box.Y + 13) / 4, box.Width / 4, box.Height / 4);
+            _shadow.RadiusX = radius / 4;
+            _shadow.RadiusY = radius / 4;
 
             var color = Ui.Mix(_pillColor, _panelColor, open);
             color.A = (byte)Math.Round(255 * _fillOpacity);
             if (_fill.Color != color)
                 _fill.Color = color;
 
-            var shade = 0.2 + 0.36 * open;
-            if (Math.Abs(ShadowPath.Opacity - shade) > 0.004)
-                ShadowPath.Opacity = shade;
+            // На белом острове чёрная тень в 0.56 выглядела грязной — в светлой теме она мягче.
+            var shade = _light ? 0.08 + 0.14 * open : 0.2 + 0.36 * open;
+            if (Math.Abs(ShadowHost.Opacity - shade) > 0.004)
+                ShadowHost.Opacity = shade;
         }
 
         ReadOnlySpan<double> wave = default;
@@ -526,28 +581,9 @@ public partial class IslandWindow : Window
 
         IslandOutline.Build(_points, width, height, radius, open, wave, relX, relY, pull);
         _drewThisFrame = true;
-        if (_glass)
-            UpdateShape(originX, originY);
 
-        if (pull > 0.001)
-        {
-            // Пилюля тянется к курсору всем контуром — рисуем её одной фигурой.
-            BodyPath.Data = WholeGeometry(originX, originY);
-            BodyEdge.Data = null;
-            _drawnWhole = true;
-        }
-        else
-        {
-            // Шов между частями ставится на границу физических пикселей, чтобы его не было видно.
-            var extent = IslandOutline.Extent(width, height, radius, open);
-            var seam = Math.Floor((originY + height / 2 - extent) * _dpiScale) / _dpiScale;
-            var left = originX - width / 2;
-            var right = originX + width / 2;
-            if (!held || _drawnWhole || BodyPath.Data is null)
-                BodyPath.Data = UpperGeometry(originX, originY, left, right, seam);
-            BodyEdge.Data = LowerGeometry(originX, originY, left, right, seam);
-            _drawnWhole = false;
-        }
+        // Тело — одна фигура без шва; перерисовка не запускает проход компоновки.
+        Body.Shape = WholeGeometry(originX, originY);
 
         _drawnWidth = width;
         _drawnHeight = height;
@@ -560,52 +596,14 @@ public partial class IslandWindow : Window
         for (var i = 1; i < _points.Length; i++)
             _polyline[i - 1] = new Point(_points[i].X + originX, _points[i].Y + originY);
 
+        // Фигура строится заново только на живом кадре (волна, курсор): в покое Draw() сюда
+        // не заходит. Переиспользовать один объект нельзя — замороженную геометрию не изменить,
+        // а незамороженная не сообщит Path'у об изменении, и кромка застыла бы на экране.
         var geometry = new StreamGeometry { FillRule = FillRule.Nonzero };
         using (var context = geometry.Open())
         {
             context.BeginFigure(new Point(_points[0].X + originX, _points[0].Y + originY), isFilled: true, isClosed: true);
             context.PolyLineTo(_polyline, isStroked: true, isSmoothJoin: true);
-        }
-
-        geometry.Freeze();
-        return geometry;
-    }
-
-    /// <summary>Верх тела: от шва вверх по левой стенке, верхняя кромка, вниз по правой до шва.</summary>
-    private StreamGeometry UpperGeometry(double originX, double originY, double left, double right, double seam)
-    {
-        var count = 0;
-        for (var i = IslandOutline.TopLeftStart; i < IslandOutline.PointCount; i++)
-            _upper[count++] = new Point(_points[i].X + originX, _points[i].Y + originY);
-        for (var i = 0; i <= IslandOutline.RightSideStart; i++)
-            _upper[count++] = new Point(_points[i].X + originX, _points[i].Y + originY);
-        _upper[count] = new Point(right, seam);
-
-        var geometry = new StreamGeometry { FillRule = FillRule.Nonzero };
-        using (var context = geometry.Open())
-        {
-            // Фигура не замкнута: заливка всё равно закрывает её по шву, а обводка шов не рисует.
-            context.BeginFigure(new Point(left, seam), isFilled: true, isClosed: false);
-            context.PolyLineTo(_upper, isStroked: true, isSmoothJoin: true);
-        }
-
-        geometry.Freeze();
-        return geometry;
-    }
-
-    /// <summary>Низ тела: от шва вниз по правой стенке, нижняя кромка с волной, вверх по левой до шва.</summary>
-    private StreamGeometry LowerGeometry(double originX, double originY, double left, double right, double seam)
-    {
-        var count = 0;
-        for (var i = IslandOutline.BottomRightStart; i <= IslandOutline.LeftSideStart; i++)
-            _lower[count++] = new Point(_points[i].X + originX, _points[i].Y + originY);
-        _lower[count] = new Point(left, seam);
-
-        var geometry = new StreamGeometry { FillRule = FillRule.Nonzero };
-        using (var context = geometry.Open())
-        {
-            context.BeginFigure(new Point(right, seam), isFilled: true, isClosed: false);
-            context.PolyLineTo(_lower, isStroked: true, isSmoothJoin: true);
         }
 
         geometry.Freeze();
@@ -631,12 +629,12 @@ public partial class IslandWindow : Window
             _panelVisible = show;
             PanelHost.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             if (show)
-                _panel.OnShown();
+                Panel.OnShown();
             else
-                _panel.OnHidden();
+                Panel.OnHidden();
         }
 
-        var compact = 1 - Smooth(open / 0.22);
+        var compact = 1 - Smooth(open / 0.28);
         if (Math.Abs(CompactHost.Opacity - compact) > 0.003)
             CompactHost.Opacity = compact;
         CompactHost.IsHitTestVisible = open < 0.3;
@@ -644,23 +642,36 @@ public partial class IslandWindow : Window
         if (!show)
             return;
 
-        var reveal = Smooth((open - 0.22) / 0.62);
+        // Панель проступает раньше, чем пилюля гаснет полностью: пустой тёмный кадр посередине раскрытия не виден.
+        var reveal = Smooth((open - 0.14) / 0.64);
         if (Math.Abs(PanelHost.Opacity - reveal) > 0.003)
             PanelHost.Opacity = reveal;
         PanelHost.IsHitTestVisible = open > 0.7;
 
-        var scale = 0.93 + 0.07 * reveal;
+        var isChat = _panel?.CurrentPage == "chat";
+        var scale = isChat ? 1.0 : 0.93 + 0.07 * reveal;
         PanelScale.ScaleX = scale;
         PanelScale.ScaleY = scale;
-        PanelShift.Y = (1 - reveal) * -5;
+        PanelShift.Y = isChat ? 0 : (1 - reveal) * -5;
 
+        // Высота панели следует за силуэтом: при переходе с высокой страницы на низкую нижняя полоса плавно
+        // поднимается вместе с нижней кромкой, а не перепрыгивает вверх, оставляя пустоту.
         var target = _motion.PanelHeightTarget;
-        if (Math.Abs(PanelHost.Height - target) > 0.5 || double.IsNaN(PanelHost.Height))
-            PanelHost.Height = target;
+        var desired = target;
+        if (open > 0.97 && !_motion.IsSettled && !double.IsNaN(PanelHost.Height))
+        {
+            desired = PanelHost.Height > target
+                ? Math.Max(target, _motion.Height)
+                : Math.Min(target, _motion.Height);
+            desired = Math.Round(desired);
+        }
+
+        if (Math.Abs(PanelHost.Height - desired) > 0.5 || double.IsNaN(PanelHost.Height))
+            PanelHost.Height = desired;
 
         // Пока панель масштабируется, она рисуется из кэша: текст не пересчитывается каждый кадр.
         // Исключение — страница чата, где WebView2 рисует через собственную GPU-поверхность D3DImage.
-        var moving = open is > 0.01 and < 0.995 && !_motion.IsSettled && _panel.CurrentPage != "chat";
+        var moving = !isChat && open is > 0.01 and < 0.995 && !_motion.IsSettled;
         if (moving && PanelHost.CacheMode is null)
         {
             _panelCache ??= new BitmapCache { RenderAtScale = VisualTreeHelper.GetDpi(this).DpiScaleX, EnableClearType = false };
@@ -680,19 +691,6 @@ public partial class IslandWindow : Window
 
     // ── Внешний вид ──────────────────────────────────────────────────────────
 
-    private static readonly Brush LightRim = CreateLightRim();
-
-    private static LinearGradientBrush CreateLightRim()
-    {
-        var brush = new LinearGradientBrush { StartPoint = new Point(0.5, 0), EndPoint = new Point(0.5, 1) };
-        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x22, 0, 0, 0), 0));
-        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x12, 0, 0, 0), 0.35));
-        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x10, 0, 0, 0), 0.78));
-        brush.GradientStops.Add(new GradientStop(Color.FromArgb(0x1C, 0, 0, 0), 1));
-        brush.Freeze();
-        return brush;
-    }
-
     private void ApplySettings()
     {
         var options = Options;
@@ -700,13 +698,13 @@ public partial class IslandWindow : Window
         // Тема: светлая, тёмная или как в Windows. Палитра меняется до того, как страницы
         // перечитают настройки, — они видят уже новую тему.
         var light = options.IsLight(Platform.Personalization.ThemeSwitch.IsDark());
+        _light = light;
         Ui.ApplyTheme(light);
         _pillColor = light ? Ui.ParseColor(options.LightPillColor, Colors.White) : Ui.ParseColor(options.PillColor, Colors.Black);
         _panelColor = light ? Ui.ParseColor(options.LightPanelColor, Color.FromRgb(0xF2, 0xF2, 0xF7)) : Ui.ParseColor(options.PanelColor, Color.FromRgb(0x1C, 0x1C, 0x1E));
-        var rim = light ? LightRim : (Brush)FindResource("IslandRimBrush");
-        BodyPath.Stroke = rim;
-        BodyEdge.Stroke = rim;
+        Body.Light = light;
         _glass = options.GlassMode && !Offscreen;
+        Body.Glass = _glass;
 
         // Размер пилюли: высота, ширина и содержимое масштабируются вместе.
         _pillScale = options.PillSize switch
@@ -728,7 +726,7 @@ public partial class IslandWindow : Window
         Ui.SetAccent(Ui.ParseColor(options.AccentColor, Color.FromRgb(0x0A, 0x84, 0xFF)));
 
         _compact.ApplySettings();
-        _panel.ApplySettings();
+        _panel?.ApplySettings();
         _drawnWidth = double.NaN;
         ApplyGlass();
         ApplyHotkeys();
@@ -736,33 +734,18 @@ public partial class IslandWindow : Window
     }
 
     /// <summary>
-    /// Стекло: система размывает то, что под окном, а окно обрезается по силуэту острова —
-    /// иначе размытым оказался бы весь его прозрачный прямоугольник. Тень в этом режиме не рисуется.
+    /// Стекло: заливка полупрозрачная, а поверх неё ложится матовая зернистость (см. <see cref="IslandBodyElement"/>).
+    /// Раньше окно обрезалось полигональным регионом GDI — края были без сглаживания, а тень пропадала.
+    /// Теперь контур остаётся гладким, тень на месте, а системное размытие фона не используется.
     /// </summary>
     private void ApplyGlass()
     {
         if (Hwnd == IntPtr.Zero)
             return;
 
-        ShadowPath.Visibility = _glass ? Visibility.Collapsed : Visibility.Visible;
-        var tint = 0x4C000000u | (uint)_pillColor.R << 16 | (uint)_pillColor.G << 8 | _pillColor.B;
-        WindowChrome.SetBlurBehind(Hwnd, _glass, tint);
-        if (!_glass)
-            WindowChrome.ClearShape(Hwnd);
-    }
-
-    private void UpdateShape(double originX, double originY)
-    {
-        if (Hwnd == IntPtr.Zero)
-            return;
-
-        for (var i = 0; i < _points.Length; i++)
-        {
-            _shape[i * 2] = (int)Math.Round((_points[i].X + originX) * _dpiScale);
-            _shape[i * 2 + 1] = (int)Math.Round((_points[i].Y + originY) * _dpiScale);
-        }
-
-        WindowChrome.SetShape(Hwnd, _shape);
+        ShadowHost.Visibility = Visibility.Visible;
+        WindowChrome.SetBlurBehind(Hwnd, false, 0);
+        WindowChrome.ClearShape(Hwnd);
     }
 
     // ── Колесо мыши и жесты ──────────────────────────────────────────────────
@@ -788,7 +771,7 @@ public partial class IslandWindow : Window
     /// </summary>
     private void OnGestureDown(object sender, MouseButtonEventArgs e)
     {
-        if (!Options.Gestures || _gesture || _panel.IsMenuOpen)
+        if (!Options.Gestures || _gesture || _panel?.IsMenuOpen == true)
             return;
 
         // Что под рукой, решает состояние, а не доля раскрытия: в режиме «по наведению» панель
@@ -819,7 +802,8 @@ public partial class IslandWindow : Window
             return;
 
         var onPill = _gestureOnPill;
-        var delta = e.GetPosition(this) - _gestureStart;
+        var point = e.GetPosition(this);
+        var delta = point - _gestureStart;
         EndGesture();
         e.Handled = true;
 
@@ -828,6 +812,8 @@ public partial class IslandWindow : Window
             // Мышь почти не сдвинулась — это обычный щелчок.
             if (onPill || _gestureOverPill)
                 PillClick();
+            else
+                ClickThrough(point);
             return;
         }
 
@@ -846,7 +832,7 @@ public partial class IslandWindow : Window
         }
         else if (horizontal)
         {
-            _panel.StepTab(delta.X < 0 ? 1 : -1);
+            Panel.StepTab(delta.X < 0 ? 1 : -1);
         }
         else if (delta.Y < 0)
         {
@@ -855,7 +841,7 @@ public partial class IslandWindow : Window
         else
         {
             // Вниз по шапке — чат, как и вниз по пилюле: жест один в обоих режимах раскрытия.
-            _panel.Navigate("chat");
+            Panel.Navigate("chat");
         }
     }
 
@@ -868,6 +854,27 @@ public partial class IslandWindow : Window
         _state.Release("gesture");
         if (IsMouseCaptured)
             ReleaseMouseCapture();
+    }
+
+    /// <summary>
+    /// Щелчок пришёлся на момент раскрытия, когда панель ещё не принимала мышь, и его захватил жест. Возвращаем его
+    /// кнопке под курсором, иначе такой щелчок пропадал бы бесследно.
+    /// </summary>
+    private void ClickThrough(Point point)
+    {
+        if (_panel is null || _motion.OpenAmount < 0.7)
+            return;
+
+        DependencyObject? hit = InputHitTest(point) as DependencyObject;
+        while (hit is not null && hit is not System.Windows.Controls.Primitives.ButtonBase)
+        {
+            hit = hit is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(hit)
+                : LogicalTreeHelper.GetParent(hit);
+        }
+
+        if (hit is System.Windows.Controls.Primitives.ButtonBase { IsEnabled: true } button)
+            button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent, button));
     }
 
     /// <summary>Истина, если под курсором кнопка, поле ввода или ползунок — там жест не начинается.</summary>
@@ -900,8 +907,8 @@ public partial class IslandWindow : Window
         _state.Pinned = true;
         _state.Open();
         if (page is not null)
-            _panel.Navigate(page);
-        _panel.RefreshHeader();
+            Panel.Navigate(page);
+        _panel?.RefreshHeader();
         SetLoop(Loop.Fast);
     }
 
@@ -910,7 +917,7 @@ public partial class IslandWindow : Window
         _state.Pinned = !_state.Pinned;
         if (_state.Pinned && _suspended == 0 && !_hiddenByFullscreen)
             _state.Open();
-        _panel.RefreshHeader();
+        _panel?.RefreshHeader();
     }
 
     internal bool IsPinned => _state.Pinned;
@@ -921,10 +928,10 @@ public partial class IslandWindow : Window
             _services.Chime("close");
         EndTextInput(restoreFocus: false);
         _state.Close();
-        _panel.RefreshHeader();
+        _panel?.RefreshHeader();
     }
 
-    internal void Navigate(string page) => _panel.Navigate(page);
+    internal void Navigate(string page) => Panel.Navigate(page);
 
     /// <summary>Сколько места по высоте может занять панель на текущем мониторе.</summary>
     internal double MaxPanelRoom => MaxPanelHeight();
@@ -940,10 +947,24 @@ public partial class IslandWindow : Window
     internal void AskChat(string text)
     {
         OpenPinned("chat");
-        _panel.AskChat(text);
+        Panel.AskChat(text);
     }
 
-    internal PanelView Panel => _panel;
+    internal PanelView Panel
+    {
+        get
+        {
+            if (_panel is null)
+            {
+                _panel = new PanelView(_services, this, Actions);
+                PanelHost.Children.Add(_panel);
+                _panel.ApplySettings();
+                _panel.SetPowerSaving(_services.PowerSaving);
+                _panel.ShowToast(_toast);
+            }
+            return _panel;
+        }
+    }
 
     /// <summary>Не даёт панели свернуться, пока открыт диалог или идёт перетаскивание.</summary>
     internal IDisposable HoldOpen(string reason)
@@ -974,7 +995,7 @@ public partial class IslandWindow : Window
             _toast = toast;
             _toastUntil = _clock.Elapsed.TotalSeconds + toast.Seconds;
             _compact.ShowToast(toast);
-            _panel.ShowToast(toast);
+            _panel?.ShowToast(toast);
             if (!replaced)
                 _edge.Kick(0.5, 60);
         }
@@ -998,7 +1019,13 @@ public partial class IslandWindow : Window
             _toastUntil = 0;
             click();
             if (ReferenceEquals(toast, _toast))
+            {
+                // Без этого после клика тост оставался на пилюле навсегда: UpdateToast видит null и не гасит представления.
                 _toast = null;
+                _compact.ShowToast(null);
+                _panel?.ShowToast(null);
+            }
+
             return;
         }
 
@@ -1013,7 +1040,7 @@ public partial class IslandWindow : Window
         {
             _toast = null;
             _compact.ShowToast(null);
-            _panel.ShowToast(null);
+            _panel?.ShowToast(null);
         }
 
         if (_toast is null && _toasts.Count > 0)
@@ -1021,7 +1048,7 @@ public partial class IslandWindow : Window
             _toast = _toasts.Dequeue();
             _toastUntil = now + _toast.Seconds;
             _compact.ShowToast(_toast);
-            _panel.ShowToast(_toast);
+            _panel?.ShowToast(_toast);
             _edge.Kick(0.5, 80);
         }
     }
@@ -1054,7 +1081,7 @@ public partial class IslandWindow : Window
         _capturing = false;
         if (Hwnd != IntPtr.Zero)
             WindowChrome.SetClickThrough(Hwnd, true);
-        _panel.RefreshHeader();
+        _panel?.RefreshHeader();
     }
 
     private void ShowAgain()
@@ -1101,13 +1128,46 @@ public partial class IslandWindow : Window
 
     private void OnPreviewKey(object sender, KeyEventArgs e)
     {
+        // Ctrl+1..4 — быстрые вкладки раскрытой панели: Главная, Чат, Буфер, Полка.
+        if (Keyboard.Modifiers == ModifierKeys.Control && _state.Mode == IslandMode.Expanded && Keyboard.FocusedElement is not System.Windows.Controls.Primitives.TextBoxBase)
+        {
+            var page = e.Key switch
+            {
+                Key.D1 or Key.NumPad1 => "home",
+                Key.D2 or Key.NumPad2 => "chat",
+                Key.D3 or Key.NumPad3 => "clipboard",
+                Key.D4 or Key.NumPad4 => "shelf",
+                _ => null
+            };
+            if (page is not null)
+            {
+                e.Handled = true;
+                Panel.Navigate(page);
+                return;
+            }
+        }
+
         if (e.Key != Key.Escape)
             return;
 
         e.Handled = true;
-        if (_panel.CloseMenu())
+        if (_panel?.CloseMenu() == true)
             return;
+
+        // Ввод текста закрывается первым Esc, сам остров — вторым.
+        if (Keyboard.FocusedElement is System.Windows.Controls.Primitives.TextBoxBase)
+        {
+            EndTextInput(restoreFocus: true);
+            return;
+        }
+
         EndTextInput(restoreFocus: true);
+        if (_state.Mode == IslandMode.Expanded)
+        {
+            _services.Chime("close");
+            _state.ForceCollapse();
+            _panel?.RefreshHeader();
+        }
     }
 
     // ── Перетаскивание на остров ─────────────────────────────────────────────
@@ -1125,15 +1185,15 @@ public partial class IslandWindow : Window
         _dragOverUntil = _clock.Elapsed.TotalSeconds + 0.35;
         _state.Open();
         var textOnly = !e.Data.GetDataPresent(DataFormats.FileDrop) && !e.Data.GetDataPresent(DataFormats.Bitmap);
-        _panel.ShowDropHint(true, textOnly);
+        Panel.ShowDropHint(true, textOnly);
     }
 
     private void OnDrop(object sender, DragEventArgs e)
     {
         e.Handled = true;
         _dragOverUntil = 0;
-        _panel.ShowDropHint(false);
-        _panel.AcceptDrop(e.Data);
+        Panel.ShowDropHint(false);
+        Panel.AcceptDrop(e.Data);
     }
 
     // ── Команды от второго экземпляра и снимок интерфейса ────────────────────
@@ -1194,7 +1254,7 @@ public partial class IslandWindow : Window
                 break;
             case "demo":
                 _services.EnableDemo();
-                _panel.EnableDemo();
+                Panel.EnableDemo();
                 break;
             case "hover":
                 _forceHover = argument != "off";
@@ -1241,7 +1301,7 @@ public partial class IslandWindow : Window
                 open = Math.Round(_motion.OpenAmount, 3),
                 width = Math.Round(_motion.Width, 1),
                 height = Math.Round(_motion.Height, 1),
-                page = _panel.CurrentPage,
+                page = _panel?.CurrentPage ?? "home",
                 loop = _loop.ToString(),
                 active = IsActive,
                 focus = Keyboard.FocusedElement?.GetType().Name ?? "",
@@ -1260,7 +1320,7 @@ public partial class IslandWindow : Window
                 playing = _services.NowPlaying?.IsPlaying == true,
                 clips = _services.Clips.Count(),
                 shelf = _services.Shelf.List().Count,
-                points = _panel.DebugPoints()
+                points = _panel?.DebugPoints() ?? []
             };
             System.IO.File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(state));
         }

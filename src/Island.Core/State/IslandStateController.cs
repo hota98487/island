@@ -10,17 +10,18 @@ public sealed class IslandStateController
     private readonly HashSet<string> _holds = [];
     private double _wantSince = -1;
     private double _leaveSince = -1;
+    private bool _suppressHoverUntilLeave;
 
     public IslandMode Mode { get; private set; } = IslandMode.Collapsed;
 
     /// <summary>Закрепление: панель не сворачивается, когда курсор ушёл.</summary>
     public bool Pinned { get; set; }
 
-    /// <summary>Пауза перед раскрытием при наведении, секунды.</summary>
+    /// <summary>Пауза перед раскрытием при наведении, секунды. Приложение настраивает её через HoverOpenDelayMs.</summary>
     public double OpenDelay { get; set; } = 0.07;
 
     /// <summary>Пауза перед закрытием: прощает случайный выход курсора за край на долю секунды.</summary>
-    public double CloseDelay { get; set; } = 0.2;
+    public double CloseDelay { get; set; } = 0.28;
 
     /// <summary>Истина — панель раскрывается только по клику, наведение её не трогает.</summary>
     public bool OpenOnClickOnly { get; set; }
@@ -53,6 +54,17 @@ public sealed class IslandStateController
             return;
         }
 
+        if (_suppressHoverUntilLeave)
+        {
+            if (!pointerInside && !summon)
+                _suppressHoverUntilLeave = false;
+            else
+            {
+                _wantSince = -1;
+                return;
+            }
+        }
+
         var want = !OpenOnClickOnly && (pointerInside || summon);
         if (!want)
         {
@@ -66,12 +78,30 @@ public sealed class IslandStateController
             Set(IslandMode.Expanded);
     }
 
-    public void Open() => Set(IslandMode.Expanded);
+    public void Open()
+    {
+        _suppressHoverUntilLeave = false;
+        Set(IslandMode.Expanded);
+    }
 
     public void Close()
     {
         Pinned = false;
         _holds.Clear();
+        Set(IslandMode.Collapsed);
+    }
+
+    /// <summary>
+    /// Принудительно сворачивает остров (например, по клавише Escape): снимает закрепление и удержания
+    /// и не даёт наведению снова открыть панель, пока курсор не покинет силуэт.
+    /// </summary>
+    public void ForceCollapse()
+    {
+        Pinned = false;
+        _holds.Clear();
+        _suppressHoverUntilLeave = true;
+        _wantSince = -1;
+        _leaveSince = -1;
         Set(IslandMode.Collapsed);
     }
 

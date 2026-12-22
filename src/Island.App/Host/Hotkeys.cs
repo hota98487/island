@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Windows.Input;
 
 namespace Island.App.Host;
@@ -23,6 +24,7 @@ internal static class Hotkeys
         new("command", "Командная строка", "Остров", AlwaysOn: true),
         new("toggle", "Открыть или свернуть остров", "Остров"),
         new("focus", "Не беспокоить", "Остров"),
+        new("awake", "Не спать: компьютер не засыпает", "Остров"),
         new("quit", "Выйти из Island", "Остров", AlwaysOn: true),
 
         new("volume-up", "Громче", "Звук и экран", Repeat: true),
@@ -46,6 +48,9 @@ internal static class Hotkeys
         new("record", "Запись экрана", "Инструменты"),
         new("pomodoro-toggle", "Помодоро: старт и пауза", "Инструменты"),
         new("theme", "Тёмная или светлая тема Windows", "Инструменты"),
+        new("layout", "Исправить раскладку выделенного текста", "Инструменты"),
+        new("stopwatch", "Секундомер: старт и пауза", "Инструменты"),
+        new("mic", "Микрофон: выключить и включить", "Звук и экран"),
 
         new("page:clipboard", "Буфер обмена", "Разделы"),
         new("page:snippets", "Шаблоны текста", "Разделы"),
@@ -61,7 +66,10 @@ internal static class Hotkeys
         new("page:shots", "История снимков", "Разделы")
     ];
 
-    public static HotkeyAction? Find(string id) => Actions.FirstOrDefault(action => action.Id == id);
+    private static readonly FrozenDictionary<string, HotkeyAction> ById =
+        Actions.ToFrozenDictionary(action => action.Id, StringComparer.Ordinal);
+
+    public static HotkeyAction? Find(string id) => string.IsNullOrEmpty(id) ? null : ById.GetValueOrDefault(id);
 
     /// <summary>Разбирает «Ctrl+Alt+Up» в модификаторы RegisterHotKey и виртуальный код клавиши.</summary>
     public static bool TryParse(string? combo, out int modifiers, out int virtualKey)
@@ -98,27 +106,63 @@ internal static class Hotkeys
             }
         }
 
-        if (!Enum.TryParse<Key>(parts[^1], ignoreCase: true, out var key) || key == Key.None)
+        if (!Enum.TryParse<Key>(parts[^1], ignoreCase: true, out var key) || IsIgnoredKey(key))
+            return false;
+
+        // Защищаем глобальный ввод: одиночные клавиши и Shift+буква из отредактированного settings.json отклоняются.
+        var hasStrongModifier = (modifiers & (ModControl | ModAlt | ModWin)) != 0;
+        if (!hasStrongModifier && !IsStandaloneAllowed(key))
             return false;
 
         virtualKey = KeyInterop.VirtualKeyFromKey(key);
         return virtualKey != 0;
     }
 
+    /// <summary>Находит дублирующиеся сочетания среди привязок (с учётом порядка модификаторов и регистра).</summary>
+    public static IReadOnlyList<(string Combo, IReadOnlyList<string> ActionIds)> FindDuplicates(IReadOnlyDictionary<string, string> bindings)
+    {
+        if (bindings is null || bindings.Count < 2)
+            return [];
+
+        var groups = new Dictionary<(int Modifiers, int VirtualKey), (string Display, List<string> Actions)>();
+        foreach (var (actionId, combo) in bindings)
+        {
+            if (string.IsNullOrWhiteSpace(actionId) || !TryParse(combo, out var modifiers, out var virtualKey))
+                continue;
+
+            var key = (modifiers, virtualKey);
+            if (!groups.TryGetValue(key, out var entry))
+            {
+                entry = (Format(combo), new List<string>());
+                groups[key] = entry;
+            }
+
+            entry.Actions.Add(actionId);
+        }
+
+        var duplicates = new List<(string Combo, IReadOnlyList<string> ActionIds)>();
+        foreach (var (_, (display, actions)) in groups)
+        {
+            if (actions.Count > 1)
+                duplicates.Add((display, actions));
+        }
+
+        return duplicates;
+    }
+
+    /// <summary>Вариант <see cref="FromKeys(Key, ModifierKeys)"/> с автоматическим разворачиванием <see cref="Key.System"/>.</summary>
+    public static string? FromKeys(Key key, Key systemKey, ModifierKeys modifiers)
+        => FromKeys(key == Key.System ? systemKey : key, modifiers);
+
     /// <summary>Сочетание из нажатия клавиш в окне настроек. null — так назначать нельзя (только модификатор или одна буква).</summary>
     public static string? FromKeys(Key key, ModifierKeys modifiers)
     {
-        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift
-            or Key.LWin or Key.RWin or Key.System or Key.None or Key.ImeProcessed or Key.DeadCharProcessed)
+        if (IsIgnoredKey(key))
             return null;
-
-        var function = key is >= Key.F1 and <= Key.F24;
-        var media = key is Key.MediaPlayPause or Key.MediaNextTrack or Key.MediaPreviousTrack or Key.MediaStop
-            or Key.VolumeUp or Key.VolumeDown or Key.VolumeMute or Key.LaunchApplication1 or Key.LaunchApplication2;
 
         // Одиночная буква или Shift+буква отняли бы у всех программ обычный ввод.
         var strong = modifiers.HasFlag(ModifierKeys.Control) || modifiers.HasFlag(ModifierKeys.Alt) || modifiers.HasFlag(ModifierKeys.Windows);
-        if (!strong && !function && !media)
+        if (!strong && !IsStandaloneAllowed(key))
             return null;
 
         var parts = new List<string>();
@@ -134,6 +178,16 @@ internal static class Hotkeys
         return string.Join("+", parts);
     }
 
+    private static bool IsIgnoredKey(Key key) => key is Key.LeftCtrl or Key.RightCtrl
+        or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift
+        or Key.LWin or Key.RWin or Key.System or Key.None or Key.ImeProcessed or Key.DeadCharProcessed;
+
+    private static bool IsStandaloneAllowed(Key key) => key is (>= Key.F1 and <= Key.F24)
+        or Key.PrintScreen or Key.Pause
+        or Key.MediaPlayPause or Key.MediaNextTrack or Key.MediaPreviousTrack or Key.MediaStop
+        or Key.VolumeUp or Key.VolumeDown or Key.VolumeMute
+        or Key.LaunchApplication1 or Key.LaunchApplication2;
+
     /// <summary>Как показать сочетание человеку: «Ctrl+Alt+↑», «Alt+Пробел».</summary>
     public static string Format(string? combo)
     {
@@ -146,7 +200,11 @@ internal static class Hotkeys
 
         var key = parts[^1];
         if (Enum.TryParse<Key>(key, ignoreCase: true, out var parsed))
+        {
+            if (parsed == Key.System)
+                return "";
             key = DisplayName(parsed);
+        }
         return string.Join("+", parts[..^1].Append(key));
     }
 
@@ -159,6 +217,7 @@ internal static class Hotkeys
         Key.Back => "Back",
         Key.Escape => "Escape",
         Key.CapsLock => "CapsLock",
+        Key.PrintScreen => "PrintScreen",
         _ => key.ToString()
     };
 
@@ -192,6 +251,7 @@ internal static class Hotkeys
         Key.MediaPlayPause => "Play/Pause",
         Key.MediaNextTrack => "Next",
         Key.MediaPreviousTrack => "Prev",
+        Key.PrintScreen => "PrtSc",
         _ => key.ToString()
     };
 }

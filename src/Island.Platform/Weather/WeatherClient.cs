@@ -1,6 +1,6 @@
 using System.Globalization;
-using System.Net.Http;
 using System.Text.Json;
+using Island.Platform.Network;
 
 namespace Island.Platform.Weather;
 
@@ -72,39 +72,57 @@ public sealed record WeatherReport(
 /// <summary>Погода из Open-Meteo: бесплатно и без ключа. Город переводится в координаты их же геокодером.</summary>
 public sealed class WeatherClient
 {
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(10) };
-    private string _geoPlace = "";
-    private (double Latitude, double Longitude, string Name)? _geo;
+    private const int MaxResponseBytes = 512 * 1024;
+    private const int MaxGeoEntries = 16;
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
-    public async Task<WeatherReport?> LoadAsync(string place, bool fahrenheit = false)
+    private readonly object _geoLock = new();
+    private readonly Dictionary<string, GeoPoint> _geoCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public async Task<WeatherReport?> LoadAsync(string place, bool fahrenheit = false, CancellationToken cancel = default)
     {
         if (string.IsNullOrWhiteSpace(place))
             return null;
 
         place = place.Trim();
-        if (_geo is null || !_geoPlace.Equals(place, StringComparison.OrdinalIgnoreCase))
+        GeoPoint point;
+        bool hasCached;
+        lock (_geoLock)
+            hasCached = _geoCache.TryGetValue(place, out point);
+
+        if (!hasCached)
         {
             var geoUrl = $"https://geocoding-api.open-meteo.com/v1/search?name={Uri.EscapeDataString(place)}&count=1&language=ru";
-            using var geo = JsonDocument.Parse(await _http.GetStringAsync(geoUrl));
+            var geoJson = await PlatformHttp.GetStringLimitedAsync(geoUrl, MaxResponseBytes, Timeout, cancel, allowHttp: false);
+            using var geo = JsonDocument.Parse(geoJson);
             if (!geo.RootElement.TryGetProperty("results", out var results) || results.GetArrayLength() == 0)
                 return null;
 
             var first = results[0];
-            _geo = (first.GetProperty("latitude").GetDouble(), first.GetProperty("longitude").GetDouble(), first.GetProperty("name").GetString() ?? place);
-            _geoPlace = place;
+            point = new GeoPoint(
+                first.GetProperty("latitude").GetDouble(),
+                first.GetProperty("longitude").GetDouble(),
+                first.GetProperty("name").GetString() ?? place);
+
+            lock (_geoLock)
+            {
+                if (_geoCache.Count >= MaxGeoEntries)
+                    _geoCache.Clear();
+                _geoCache[place] = point;
+            }
         }
 
-        var (latitude, longitude, name) = _geo.Value;
         var unit = fahrenheit ? "&temperature_unit=fahrenheit" : "";
         var url =
             "https://api.open-meteo.com/v1/forecast" +
-            $"?latitude={latitude.ToString(CultureInfo.InvariantCulture)}&longitude={longitude.ToString(CultureInfo.InvariantCulture)}" +
+            $"?latitude={point.Latitude.ToString(CultureInfo.InvariantCulture)}&longitude={point.Longitude.ToString(CultureInfo.InvariantCulture)}" +
             "&current=temperature_2m,apparent_temperature,weather_code,is_day,wind_speed_10m,relative_humidity_2m" +
             "&hourly=temperature_2m,weather_code,is_day" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
             "&wind_speed_unit=ms&timezone=auto&forecast_days=6" + unit;
 
-        using var forecast = JsonDocument.Parse(await _http.GetStringAsync(url));
+        var forecastJson = await PlatformHttp.GetStringLimitedAsync(url, MaxResponseBytes, Timeout, cancel, allowHttp: false);
+        using var forecast = JsonDocument.Parse(forecastJson);
         var root = forecast.RootElement;
         var current = root.GetProperty("current");
         var currentTime = DateTime.Parse(current.GetProperty("time").GetString()!, CultureInfo.InvariantCulture);
@@ -141,7 +159,7 @@ public sealed class WeatherClient
         }
 
         return new WeatherReport(
-            name,
+            point.Name,
             current.GetProperty("temperature_2m").GetDouble(),
             current.GetProperty("apparent_temperature").GetDouble(),
             current.GetProperty("weather_code").GetInt32(),
@@ -152,4 +170,6 @@ public sealed class WeatherClient
             list,
             DateTime.Now);
     }
+
+    private readonly record struct GeoPoint(double Latitude, double Longitude, string Name);
 }

@@ -104,8 +104,12 @@ public static partial class LrcParser
             var content = WordTag().Replace(line[(last.Index + last.Length)..], "").Trim();
             foreach (Match stamp in stamps)
             {
-                var minutes = int.Parse(stamp.Groups[1].Value, CultureInfo.InvariantCulture);
-                var seconds = double.Parse(stamp.Groups[2].Value.Replace(',', '.'), CultureInfo.InvariantCulture);
+                if (!int.TryParse(stamp.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var minutes))
+                    continue;
+                var secondsText = stamp.Groups[2].Value.Replace(',', '.').Replace(':', '.');
+                if (!double.TryParse(secondsText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) || !double.IsFinite(seconds))
+                    continue;
+
                 var time = TimeSpan.FromSeconds(minutes * 60 + seconds) + offset;
                 result.Add(new LyricLine(time < TimeSpan.Zero ? TimeSpan.Zero : time, content));
             }
@@ -118,7 +122,7 @@ public static partial class LrcParser
     [GeneratedRegex(@"\[(\d{1,3}):(\d{1,2}(?:[.,:]\d{1,3})?)\]")]
     private static partial Regex TimeTag();
 
-    [GeneratedRegex(@"<\d{1,3}:\d{1,2}(?:[.,]\d{1,3})?>")]
+    [GeneratedRegex(@"<\d{1,3}:\d{1,2}(?:[.,:]\d{1,3})?>")]
     private static partial Regex WordTag();
 
     [GeneratedRegex(@"^\[offset:\s*([+-]?\d+)\s*\]$", RegexOptions.IgnoreCase)]
@@ -177,15 +181,22 @@ public static partial class TrackCleaner
         return Squash(value.Trim());
     }
 
+    private static readonly string[] Noise =
+    [
+        "official", "video", "audio", "lyric", "visualizer", "remaster", "hd", "hq", "4k", "mv", "explicit",
+        "feat", "ft.", "prod", "live", "version", "edit", "клип", "премьера", "официаль", "текст", "альбом"
+    ];
+
     private static bool IsNoise(string bracket)
     {
         var text = bracket.ToLowerInvariant();
-        string[] noise =
-        [
-            "official", "video", "audio", "lyric", "visualizer", "remaster", "hd", "hq", "4k", "mv", "explicit",
-            "feat", "ft.", "prod", "live", "version", "edit", "клип", "премьера", "официаль", "текст", "альбом"
-        ];
-        return noise.Any(text.Contains);
+        for (var i = 0; i < Noise.Length; i++)
+        {
+            if (text.Contains(Noise[i], StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
     }
 
     private static string Squash(string value) => Spaces().Replace(value, " ").Trim();
@@ -196,7 +207,7 @@ public static partial class TrackCleaner
     [GeneratedRegex(@"\s+(feat\.?|ft\.?|featuring)\s+.*$", RegexOptions.IgnoreCase)]
     private static partial Regex Feat();
 
-    [GeneratedRegex(@"\s*[\|/]\s*.*$")]
+    [GeneratedRegex(@"\s+/\s+.*$|\s*\|.*$")]
     private static partial Regex TrailingNoise();
 
     [GeneratedRegex(@"^(.{1,80}?)\s+[-–—]\s+(.{1,200})$")]

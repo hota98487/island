@@ -6,9 +6,10 @@ using System.Windows.Threading;
 using Island.App.Controls;
 using Island.App.Host;
 using Island.App.Overlay;
-using Island.Core.Licensing;
 using Island.Core.Settings;
 using Island.Platform.Update;
+using Island.Platform.Storage;
+using Microsoft.Win32;
 
 namespace Island.App.Settings;
 
@@ -26,11 +27,10 @@ internal sealed class SettingsWindow : Window
         ("music", "Музыка", Icons.Music),
         ("chat", "Чат", Icons.Chat),
         ("capture", "Снимки и запись", Icons.Camera),
-        ("data", "Погода и буфер", Icons.Clipboard),
+        ("data", "Данные и буфер", Icons.Clipboard),
         ("extras", "Функции", Icons.Sparkle),
         ("hotkeys", "Горячие клавиши", Icons.Keyboard),
-        ("updates", "Обновления", Icons.Update),
-        ("license", "Лицензия", Icons.Key)
+        ("updates", "Обновления", Icons.Update)
     ];
 
     private readonly IslandServices _services;
@@ -148,9 +148,6 @@ internal sealed class SettingsWindow : Window
                 break;
             case "updates":
                 BuildUpdates();
-                break;
-            case "license":
-                BuildLicense();
                 break;
         }
     }
@@ -292,12 +289,10 @@ internal sealed class SettingsWindow : Window
         Toggle("Системные уведомления Windows", "Показывать новые уведомления приложений прямо в острове", () => _settings.PillShowNotifications, value => _settings.PillShowNotifications = value);
 
         Group("Персонаж");
-        var locked = !_services.License.Allows(ProFeature.ExtraCharacters);
         var characters = CharacterView.Characters
-            .Where(character => !locked || character.Id is "eyes" or "none")
             .Select(character => (character.Id, character.Name))
             .ToArray();
-        ComboRow("Кто живёт на острове", locked ? "Остальные персонажи — в Pro" : "Следит за курсором, моргает и танцует под музыку", characters, () => _settings.CharacterId, value => _settings.CharacterId = value);
+        ComboRow("Кто живёт на острове", "Следит за курсором, моргает и танцует под музыку", characters, () => _settings.CharacterId, value => _settings.CharacterId = value);
         Toggle("Показывать в пилюле", "В шапке раскрытой панели персонаж есть всегда", () => _settings.CharacterInPill, value => _settings.CharacterInPill = value);
     }
 
@@ -457,6 +452,9 @@ internal sealed class SettingsWindow : Window
 
     private void BuildMusic()
     {
+        Group("Шейкер");
+        Toggle("Волна под бит", "Нижняя кромка реагирует на удары в звуке компьютера. Работает с жидкой кромкой, когда выключено энергосбережение", () => _settings.BeatPulse, value => _settings.BeatPulse = value);
+        SliderRow("Сила волны", "", 0.25, 1.5, () => _settings.BeatStrength, value => _settings.BeatStrength = value, value => $"{value:0%}");
         Group("Источники");
         Note("Остров показывает трек из любого плеера, который виден Windows (Spotify, браузеры, Яндекс Музыка, VLC…), а также из AIMP и Winamp напрямую.");
 
@@ -569,6 +567,51 @@ internal sealed class SettingsWindow : Window
         clear.HorizontalAlignment = HorizontalAlignment.Left;
         clear.Margin = new Thickness(0, 6, 0, 0);
         _content.Children.Add(clear);
+
+        Group("Перенос на другой компьютер");
+        Note("ZIP-архив содержит заметки, шаблоны, горячие клавиши и оформление панели. Импорт объединяет записи и применяет настройки из архива.");
+        var history = new CheckBox { Content = "Включить историю буфера при переносе", Foreground = Ui.Text, Margin = new Thickness(0, 4, 0, 10) };
+        _content.Children.Add(history);
+        var transfer = new StackPanel { Orientation = Orientation.Horizontal };
+        transfer.Children.Add(Ui.ChipButton(Icons.Save, "Экспорт", () => TransferProfile(true, history.IsChecked == true)).Margin(0, 0, 8, 0));
+        transfer.Children.Add(Ui.ChipButton(Icons.Folder, "Импорт", () => TransferProfile(false, history.IsChecked == true)));
+        _content.Children.Add(transfer);
+    }
+
+    private async void TransferProfile(bool export, bool history)
+    {
+        FileDialog dialog = export
+            ? new SaveFileDialog { FileName = $"Island-{DateTime.Today:yyyy-MM-dd}.zip", DefaultExt = ".zip" }
+            : new OpenFileDialog();
+        dialog.Filter = "Профиль Island (*.zip)|*.zip";
+        if (dialog.ShowDialog(this) != true)
+            return;
+
+        _save.Stop();
+        _services.Settings.Save();
+        IsEnabled = false;
+        var path = dialog.FileName;
+        var db = _services.Database.Path;
+        try
+        {
+            if (export)
+                await Task.Run(() => ProfileArchive.Export(path, db, _settings, history));
+            else
+            {
+                await Task.Run(() => ProfileArchive.Import(path, db, history));
+                ProfileArchive.ApplyPending(_services.Database, _services.Settings);
+            }
+            _services.Notify(export ? "Профиль сохранён" : "Данные импортированы");
+        }
+        catch (Exception ex)
+        {
+            App.Log(ex);
+            MessageBox.Show(this, ex.Message, "Перенос профиля", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            IsEnabled = true;
+        }
     }
 
     private void BuildExtras()
@@ -582,11 +625,21 @@ internal sealed class SettingsWindow : Window
 
         Group("Вид и поведение");
         Toggle("Стекло", "Полупрозрачный остров с размытием того, что под ним. Тень в этом режиме не рисуется", () => _settings.GlassMode, value => _settings.GlassMode = value);
-        Toggle("Пульс в такт музыке", "Нижняя кромка пилюли вздрагивает на каждом ударе", () => _settings.BeatPulse, value => _settings.BeatPulse = value);
         Toggle("Не беспокоить", "Остров молчит об уведомлениях Windows и подсказках, в пилюле остаётся только время. Таймеры, события и ответы на ваши действия показываются", () => _settings.FocusMode, value => _settings.FocusMode = value);
         Toggle("Загрузка системы в пилюле", "Процессор и память рядом со временем", () => _settings.PillShowStats, value => _settings.PillShowStats = value);
         ComboRow("Энергосбережение", "Остров реже рисует кадры, не колышет кромку и не пульсирует под музыку", [("auto", "От батареи"), ("on", "Всегда"), ("off", "Никогда")], () => _settings.PowerSaver, value => _settings.PowerSaver = value);
         Toggle("Кто использует микрофон и камеру", "Остров называет программу, которая их включила, и показывает её в шапке панели", () => _settings.MicAppNames, value => _settings.MicAppNames = value);
+
+        Group("Батарея и сон");
+        Toggle("Сообщать о батарее", "Мало заряда, подключена зарядка, батарея зарядилась. О низком заряде остров скажет и в режиме «Не беспокоить»", () => _settings.BatteryAlerts, value => _settings.BatteryAlerts = value);
+        SliderRow("Мало заряда", "При каком заряде предупреждать. На 10% остров предупредит ещё раз", 15, 50, () => _settings.BatteryLowLevel, value => _settings.BatteryLowLevel = (int)Math.Round(value / 5) * 5, value => $"{value:0}%");
+        SliderRow("Батарея заряжена", "Поставьте 80%, чтобы снимать ноутбук с зарядки раньше и беречь батарею", 60, 100, () => _settings.BatteryChargedLevel, value => _settings.BatteryChargedLevel = (int)Math.Round(value / 5) * 5, value => $"{value:0}%");
+        Toggle("«Не спать» держит включённым и экран", "Выключите, если экран может гаснуть, а компьютер должен работать: загрузка, рендер, копирование", () => _settings.AwakeKeepDisplay, value => _settings.AwakeKeepDisplay = value);
+        Note("Режим «Не спать» включается кнопкой в сетке инструментов, из трея, горячей клавишей или командой «не спать 2 часа».");
+
+        Group("Перерывы для глаз");
+        Toggle("Напоминать о перерыве", "После долгой работы без пауз остров предложит 20 секунд посмотреть вдаль. Если вы сами отошли от компьютера, отсчёт начнётся заново", () => _settings.EyeBreaks, value => _settings.EyeBreaks = value);
+        SliderRow("Напоминать через", "Сколько работать без перерыва", 10, 60, () => _settings.EyeBreakMinutes, value => _settings.EyeBreakMinutes = (int)Math.Round(value / 5) * 5, value => $"{value:0} мин");
 
         Group("Помодоро");
         SliderRow("Работа", "", 5, 90, () => _settings.PomodoroWork, value => _settings.PomodoroWork = (int)Math.Round(value), value => $"{value:0} мин");
@@ -599,6 +652,7 @@ internal sealed class SettingsWindow : Window
         clearHistory.HorizontalAlignment = HorizontalAlignment.Left;
         _content.Children.Add(clearHistory.Margin(0, 0, 0, 4));
         Note("Alt+Пробел, затем Ctrl+↑ и Ctrl+↓ — прошлые запросы. Пустая строка показывает последние из них.");
+        TextRow("Основная валюта", "Сумма без указанной цели («100 usd», «50 евро») пересчитывается в неё. Код из трёх букв. Курсы — open.er-api.com", () => _settings.HomeCurrency, value => _settings.HomeCurrency = value.Trim().ToUpperInvariant(), "RUB", 90);
 
         Group("Перевод и ИИ");
         var languages = Platform.Translate.Translator.Languages.Select(language => (language.Code, language.Name)).ToArray();
@@ -769,53 +823,6 @@ internal sealed class SettingsWindow : Window
         _content.Children.Add(check.Margin(0, 8, 0, 8));
         _content.Children.Add(status);
         Note($"Установлена версия {UpdateService.CurrentVersion.ToString(3)}. Пакет обновления сверяется по SHA-256, а подписанный манифест — ещё и по подписи разработчика.");
-    }
-
-    private void BuildLicense()
-    {
-        var status = _services.License.Status;
-        Group("Состояние");
-        var badge = Ui.Label(status.Describe(), 16, status.Kind == LicenseKind.Free ? Ui.Orange : Ui.Green, FontWeights.SemiBold);
-        _content.Children.Add(badge.Margin(0, 0, 0, 6));
-        Note(status.Kind switch
-        {
-            LicenseKind.Trial => "Первые 14 дней открыты все функции. После этого без ключа продолжат работать пилюля, плеер, буфер, полка, заметки, снимки, пипетка, командная строка и погода.",
-            LicenseKind.Free => "Пробный срок закончился. Базовые функции работают как прежде; чат, запись экрана, распознавание текста, QR, тексты песен и дополнительные персонажи откроются после ввода ключа.",
-            _ => "Все функции открыты. Спасибо за поддержку!"
-        });
-
-        Group("Ключ");
-        var key = Ui.Box("ISLAND-…", _settings.LicenseKey);
-        key.Width = 420;
-        var result = Ui.Label("", 12.5, Ui.Muted);
-        var activate = Ui.ChipButton(Icons.Key, "Активировать", () =>
-        {
-            if (_services.License.Activate(key.Text))
-            {
-                _services.Notify("Pro активирован", Icons.Check);
-                ShowSection("license");
-            }
-            else
-            {
-                result.Text = "Ключ не подошёл или его срок истёк.";
-                result.Foreground = Ui.Danger;
-            }
-        });
-        activate.Tag = "on";
-        var line = new StackPanel { Orientation = Orientation.Horizontal };
-        line.Children.Add(key);
-        line.Children.Add(activate.Margin(8, 0, 0, 0));
-        _content.Children.Add(line);
-        _content.Children.Add(result.Margin(2, 8, 0, 0));
-
-        Group("Что входит в Pro");
-        foreach (var feature in new[] { "Встроенные чаты Gemini и DeepSeek без API-ключей", "Запись экрана со звуком", "Текст с экрана (OCR)", "QR-коды", "Тексты песен в такт", "Дополнительные персонажи" })
-        {
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-            row.Children.Add(Ui.Icon(Icons.Check, 12, Ui.Green).Margin(0, 0, 10, 0));
-            row.Children.Add(Ui.Label(feature, 13));
-            _content.Children.Add(row);
-        }
     }
 
     private async Task RefreshWeatherSoon()

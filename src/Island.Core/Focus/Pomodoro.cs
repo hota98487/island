@@ -135,13 +135,13 @@ public sealed class Pomodoro : IActivitySource
             Pause(now);
     }
 
-    /// <summary>Сразу к следующему отрезку. Пропущенная работа в счёт не идёт.</summary>
+    /// <summary>Сразу к следующему отрезку. Пропущенная работа в счёт не идёт и длинный перерыв не даёт.</summary>
     public void Skip(DateTime now)
     {
         if (Phase == PomodoroPhase.Idle)
             return;
 
-        var next = Phase == PomodoroPhase.Work ? NextBreak(Completed + 1) : PomodoroPhase.Work;
+        var next = Phase == PomodoroPhase.Work ? PomodoroPhase.ShortBreak : PomodoroPhase.Work;
         var finished = Phase;
         Begin(next, now);
         PhaseFinished?.Invoke(finished, next);
@@ -164,10 +164,10 @@ public sealed class Pomodoro : IActivitySource
             CompletedToday = 0;
         }
 
-        if (Phase == PomodoroPhase.Idle)
+        if (Phase == PomodoroPhase.Idle || IsPaused)
             return;
 
-        if (!IsPaused && now >= Ends)
+        if (now >= Ends)
         {
             var finished = Phase;
             PomodoroPhase next;
@@ -223,25 +223,33 @@ public sealed class Pomodoro : IActivitySource
 
     private void Publish(DateTime now)
     {
-        ActivityModel? model = null;
-        if (Phase != PomodoroPhase.Idle)
+        if (Phase == PomodoroPhase.Idle)
         {
-            var left = Format(Remaining(now));
-            model = new ActivityModel
-            {
-                Id = Id,
-                Kind = Phase == PomodoroPhase.Work ? ActivityKind.Pomodoro : ActivityKind.Break,
-                Title = Describe(Phase),
-                Subtitle = IsPaused ? "пауза · " + left : left,
-                Progress = Progress(now),
-                Priority = 70,
-                IsActive = true
-            };
+            if (Current is null)
+                return;
+
+            Current = null;
+            Changed?.Invoke(this, EventArgs.Empty);
+            return;
         }
 
-        var same = Current?.Title == model?.Title && Current?.Subtitle == model?.Subtitle;
-        Current = model;
-        if (!same)
-            Changed?.Invoke(this, EventArgs.Empty);
+        var kind = Phase == PomodoroPhase.Work ? ActivityKind.Pomodoro : ActivityKind.Break;
+        var title = Describe(Phase);
+        var left = Format(Remaining(now));
+        var subtitle = IsPaused ? "пауза · " + left : left;
+        if (Current is { } existing && existing.Kind == kind && existing.Title == title && existing.Subtitle == subtitle)
+            return;
+
+        Current = new ActivityModel
+        {
+            Id = Id,
+            Kind = kind,
+            Title = title,
+            Subtitle = subtitle,
+            Progress = Progress(now),
+            Priority = 70,
+            IsActive = true
+        };
+        Changed?.Invoke(this, EventArgs.Empty);
     }
 }

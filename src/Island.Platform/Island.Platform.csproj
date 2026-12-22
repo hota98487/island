@@ -4,13 +4,13 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <UseWindowsForms>true</UseWindowsForms>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Island.Platform</RootNamespace>
     <Description>Windows-слой острова: медиа, захват экрана, сеть, хранилище, чат, обновления.</Description>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Update/ApplyUpdate.ps1" LogicalName="Island.ApplyUpdate.ps1" />
     <ProjectReference Include="..\Island.Core\Island.Core.csproj" />
   </ItemGroup>
 

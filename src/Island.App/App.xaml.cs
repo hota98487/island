@@ -17,6 +17,8 @@ namespace Island.App;
 public partial class App : Application
 {
     private static readonly object LogGate = new();
+    private const int UnhandledBurstLimit = 10;
+    private const long UnhandledBurstWindowMs = 5_000;
 
     /// <summary>
     /// Истина в проверочном режиме (--offscreen): все окна открываются за пределами экрана
@@ -24,6 +26,15 @@ public partial class App : Application
     /// </summary>
     public static bool Offscreen { get; private set; }
 
+    /// <summary>Путь к файлу журнала ошибок приложения.</summary>
+    internal static string LogPath => Path.Combine(AppPaths.Data, "island.log");
+
+    internal bool Exiting { get; private set; }
+    private bool _canClose;
+    private volatile bool _startupComplete;
+    private volatile bool _startupFailed;
+    private bool _handlingUnhandled;
+    private readonly Queue<long> _unhandledTimestamps = new();
     private Mutex? _mutex;
     private bool _ownsMutex;
     private IslandServices? _services;
@@ -33,21 +44,35 @@ public partial class App : Application
     /// <summary>Пишет ошибку в island.log рядом с данными. Оверлей не должен падать из-за сбоя одного кадра.</summary>
     public static void Log(Exception exception)
     {
+        WriteLogEntry(exception.ToString());
+        System.Diagnostics.Debug.WriteLine(exception);
+    }
+
+    /// <summary>Пишет информационную запись в island.log без фиктивного исключения.</summary>
+    public static void LogInfo(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+            return;
+
+        WriteLogEntry("[INFO] " + message);
+        System.Diagnostics.Debug.WriteLine("[INFO] " + message);
+    }
+
+    private static void WriteLogEntry(string body)
+    {
         try
         {
             lock (LogGate)
             {
-                var path = Path.Combine(AppPaths.Data, "island.log");
+                var path = LogPath;
                 if (File.Exists(path) && new FileInfo(path).Length > 512 * 1024)
-                    File.Delete(path);
-                File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {exception}{Environment.NewLine}{Environment.NewLine}");
+                    File.Move(path, path + ".1", overwrite: true);
+                File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {body}{Environment.NewLine}{Environment.NewLine}");
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
         }
-
-        System.Diagnostics.Debug.WriteLine(exception);
     }
 
     protected override void OnStartup(StartupEventArgs e)
@@ -68,8 +93,6 @@ public partial class App : Application
             _ownsMutex = true;
         }
 
-        Log(new Exception($"Startup instance={instance}, ownsMutex={_ownsMutex}"));
-
         if (!_ownsMutex)
         {
             // Остров уже запущен: передаём ему команду (или просим раскрыться) и выходим.
@@ -80,11 +103,31 @@ public partial class App : Application
 
         DispatcherUnhandledException += (_, args) =>
         {
-            Log(args.Exception);
-            args.Handled = true;
+            if (!_startupComplete)
+                _startupFailed = true;
+
+            // Защита от рекурсии и лавины исключений (>10 за 5 с): лучше аварийно завершиться, чем зависнуть.
+            if (_handlingUnhandled || RecordUnhandledBurst() > UnhandledBurstLimit)
+            {
+                Log(args.Exception);
+                return;
+            }
+
+            _handlingUnhandled = true;
+            try
+            {
+                Log(args.Exception);
+                args.Handled = true;
+            }
+            finally
+            {
+                _handlingUnhandled = false;
+            }
         };
         TaskScheduler.UnobservedTaskException += (_, args) =>
         {
+            if (!_startupComplete)
+                _startupFailed = true;
             Log(args.Exception);
             args.SetObserved();
         };
@@ -99,7 +142,14 @@ public partial class App : Application
 
         _window = new IslandWindow(_services, offscreen);
         MainWindow = _window;
-        _window.ExitRequested += (_, _) => Shutdown();
+        _window.ExitRequested += (_, _) => RequestShutdown();
+        _window.Closing += (_, args) =>
+        {
+            if (_canClose)
+                return;
+            args.Cancel = true;
+            Dispatcher.BeginInvoke(() => RequestShutdown());
+        };
         _window.Show();
 
         _pipeCancel = new CancellationTokenSource();
@@ -111,11 +161,57 @@ public partial class App : Application
             _ = RunScriptAsync(script);
 
         base.OnStartup(e);
+        var signalName = Environment.GetEnvironmentVariable("ISLAND_UPDATE_EVENT");
+        Environment.SetEnvironmentVariable("ISLAND_UPDATE_EVENT", null);
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
+        {
+            _startupComplete = true;
+
+            // Сигнализируем установщику об успешном запуске только если старт прошёл без необработанных сбоев.
+            if (!_startupFailed && !string.IsNullOrEmpty(signalName) && EventWaitHandle.TryOpenExisting(signalName, out var ready))
+                using (ready) ready.Set();
+
+            if (settings.LoadResult == SettingsLoad.RestoredFromBackup)
+                _services?.Notify(new ToastInfo("Файл настроек был повреждён — восстановлена резервная копия", Controls.Icons.Warning, "warn", 6));
+            else if (settings.LoadResult == SettingsLoad.ResetToDefaults)
+                _services?.Notify(new ToastInfo("Файл настроек был повреждён — загружены настройки по умолчанию", Controls.Icons.Warning, "warn", 6));
+        });
+    }
+
+    private int RecordUnhandledBurst()
+    {
+        var now = Environment.TickCount64;
+        while (_unhandledTimestamps.Count > 0 && now - _unhandledTimestamps.Peek() > UnhandledBurstWindowMs)
+            _unhandledTimestamps.Dequeue();
+        _unhandledTimestamps.Enqueue(now);
+        return _unhandledTimestamps.Count;
+    }
+
+    internal async void RequestShutdown(string? update = null)
+    {
+        if (Exiting || _window is null || _services is null)
+            return;
+        Exiting = true;
+        try
+        {
+            if (_services.IsRecording)
+                _services.Notify("Сохраняем запись…");
+            await _window.Actions.FinishRecordingAsync();
+            if (update is not null && !Island.Platform.Update.UpdateService.Apply(update))
+                throw new IOException("Не удалось подготовить обновление.");
+            _canClose = true;
+            Shutdown();
+        }
+        catch (Exception ex)
+        {
+            Exiting = false;
+            Log(ex);
+            _services.Notify(ex.Message, Controls.Icons.Warning, "error");
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        Log(new Exception($"OnExit code={e.ApplicationExitCode}"));
         _pipeCancel?.Cancel();
         if (_ownsMutex)
         {
@@ -128,6 +224,7 @@ public partial class App : Application
             }
         }
 
+        _services?.Settings.FlushPendingSave();
         _services?.Dispose();
         _mutex?.Dispose();
         base.OnExit(e);

@@ -4,15 +4,19 @@
     <!-- Палитра. Акцент меняется из настроек, поэтому на него ссылаются через DynamicResource. -->
     <SolidColorBrush x:Key="IslandText" Color="#F5F5F7"/>
     <SolidColorBrush x:Key="IslandMuted" Color="#A1A1A8"/>
-    <SolidColorBrush x:Key="IslandFaint" Color="#6C6C72"/>
+    <SolidColorBrush x:Key="IslandFaint" Color="#8E8E95"/>
     <SolidColorBrush x:Key="IslandChip" Color="#16FFFFFF"/>
     <SolidColorBrush x:Key="IslandChipHover" Color="#26FFFFFF"/>
     <SolidColorBrush x:Key="IslandStroke" Color="#1CFFFFFF"/>
+    <SolidColorBrush x:Key="IslandBorder" Color="#16FFFFFF"/>
     <SolidColorBrush x:Key="IslandDanger" Color="#FF453A"/>
     <SolidColorBrush x:Key="IslandGreen" Color="#30D158"/>
     <SolidColorBrush x:Key="IslandOrange" Color="#FF9F0A"/>
     <SolidColorBrush x:Key="IslandAccent" Color="#0A84FF"/>
-    <SolidColorBrush x:Key="IslandAccentSoft" Color="#330A84FF"/>
+    <SolidColorBrush x:Key="IslandAccentSoft" Color="#380A84FF"/>
+    <SolidColorBrush x:Key="IslandAccentHover" Color="#2C96FF"/>
+    <SolidColorBrush x:Key="IslandAccentText" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="IslandTabText" Color="#4CA3FF"/>
     <SolidColorBrush x:Key="IslandWindow" Color="#1C1C1E"/>
     <SolidColorBrush x:Key="IslandField" Color="#2C2C2E"/>
     <SolidColorBrush x:Key="IslandSurface" Color="#2C2C2E"/>
@@ -28,7 +32,7 @@
     <FontFamily x:Key="IslandIcons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
     <FontFamily x:Key="IslandFont">Segoe UI Variable Text, Segoe UI</FontFamily>
 
-    <!-- Круглая кнопка-значок: транспорт плеера, закрепление, кнопки строк. -->
+    <!-- Круглая кнопка-значок: транспорт плеера, закрепление, кнопки строк. Tag="on" — активное состояние. -->
     <Style x:Key="IslandIconButton" TargetType="ButtonBase">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource IslandText}"/>
@@ -47,14 +51,17 @@
                         <Border.RenderTransform>
                             <ScaleTransform x:Name="Press" ScaleX="1" ScaleY="1"/>
                         </Border.RenderTransform>
-                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Grid>
+                            <Border x:Name="HoverOverlay" CornerRadius="10" Background="Transparent" IsHitTestVisible="False"/>
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandChip}"/>
+                            <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource IslandChip}"/>
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandChipHover}"/>
+                            <Setter TargetName="HoverOverlay" Property="Background" Value="{DynamicResource IslandChipHover}"/>
                             <Trigger.EnterActions>
                                 <BeginStoryboard>
                                     <Storyboard>
@@ -80,6 +87,35 @@
                                 </BeginStoryboard>
                             </Trigger.ExitActions>
                         </Trigger>
+                        <Trigger Property="Tag" Value="on">
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccent}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccentText}"/>
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="Tag" Value="on"/>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccentHover}"/>
+                            <Setter TargetName="HoverOverlay" Property="Background" Value="Transparent"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccentText}"/>
+                        </MultiTrigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="Tag" Value="on"/>
+                                <Condition Property="IsPressed" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccent}"/>
+                            <Setter TargetName="HoverOverlay" Property="Background" Value="#24000000"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccentText}"/>
+                        </MultiTrigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="Tag" Value="soft-on"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccentSoft}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccent}"/>
+                        </MultiTrigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.32"/>
                         </Trigger>
@@ -102,16 +138,15 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ButtonBase">
-                    <Border x:Name="Plate" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}">
+                    <Border x:Name="Plate" Background="{TemplateBinding Background}" CornerRadius="10" Padding="{TemplateBinding Padding}" RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="Press" ScaleX="1" ScaleY="1"/>
+                        </Border.RenderTransform>
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandChipHover}"/>
-                        </Trigger>
-                        <Trigger Property="Tag" Value="on">
-                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccent}"/>
-                            <Setter Property="Foreground" Value="#FFFFFF"/>
                         </Trigger>
                         <Trigger Property="Tag" Value="flat">
                             <Setter TargetName="Plate" Property="Background" Value="Transparent"/>
@@ -123,9 +158,65 @@
                             </MultiTrigger.Conditions>
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandChip}"/>
                         </MultiTrigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="Plate" Property="Opacity" Value="0.7"/>
+                        <Trigger Property="Tag" Value="on">
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccent}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccentText}"/>
                         </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="Tag" Value="on"/>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccentHover}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandAccentText}"/>
+                        </MultiTrigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Plate" Property="Opacity" Value="0.88"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleX" To="0.96" Duration="0:0:0.065">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleY" To="0.96" Duration="0:0:0.065">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                        <Trigger Property="Tag" Value="tab-on">
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccentSoft}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandTabText}"/>
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="Tag" Value="tab-on"/>
+                                <Condition Property="IsMouseOver" Value="True"/>
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandAccentSoft}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource IslandTabText}"/>
+                        </MultiTrigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.4"/>
                         </Trigger>
@@ -148,7 +239,10 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ButtonBase">
-                    <Border x:Name="Plate" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}">
+                    <Border x:Name="Plate" Background="{TemplateBinding Background}" CornerRadius="12" Padding="{TemplateBinding Padding}" RenderTransformOrigin="0.5,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="Press" ScaleX="1" ScaleY="1"/>
+                        </Border.RenderTransform>
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                     </Border>
                     <ControlTemplate.Triggers>
@@ -157,6 +251,38 @@
                         </Trigger>
                         <Trigger Property="IsPressed" Value="True">
                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource IslandPressSoft}"/>
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleX" To="0.96" Duration="0:0:0.065">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleY" To="0.96" Duration="0:0:0.065">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Press" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.4"/>
@@ -265,10 +391,51 @@
 
     <!-- Ползунок: тонкая дорожка с акцентной заливкой и круглой ручкой. -->
     <Style x:Key="IslandSliderThumb" TargetType="Thumb">
+        <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
-                    <Ellipse Width="14" Height="14" Fill="#FFFFFF" Stroke="{DynamicResource IslandKnobStroke}" StrokeThickness="1"/>
+                    <Ellipse x:Name="Dot" Width="14" Height="14" Fill="#FFFFFF" Stroke="{DynamicResource IslandKnobStroke}" StrokeThickness="1" RenderTransformOrigin="0.5,0.5">
+                        <Ellipse.RenderTransform>
+                            <ScaleTransform x:Name="Zoom" ScaleX="1" ScaleY="1"/>
+                        </Ellipse.RenderTransform>
+                    </Ellipse>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Zoom" Storyboard.TargetProperty="ScaleX" To="1.12" Duration="0:0:0.12">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Zoom" Storyboard.TargetProperty="ScaleY" To="1.12" Duration="0:0:0.12">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Zoom" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.14">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                        <DoubleAnimation Storyboard.TargetName="Zoom" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.14">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
@@ -336,19 +503,56 @@
                         </Border>
                     </Grid>
                     <ControlTemplate.Triggers>
+                        <!--
+                            Переезд ползунка. Событийные триггеры (Checked/Unchecked) срабатывают уже при
+                            создании переключателя, когда шаблон ещё не применён и имя Slide не разрешить,
+                            поэтому анимация ведётся на триггерах состояния.
+                        -->
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Track" Property="Background" Value="{DynamicResource IslandAccent}"/>
                             <Trigger.EnterActions>
                                 <BeginStoryboard>
                                     <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" To="16" Duration="0:0:0.14"/>
+                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" From="-16" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                     </Storyboard>
                                 </BeginStoryboard>
                             </Trigger.EnterActions>
                             <Trigger.ExitActions>
                                 <BeginStoryboard>
                                     <Storyboard>
-                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" To="0" Duration="0:0:0.14"/>
+                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" From="16" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.ExitActions>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="False">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" From="16" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard>
+                                    <Storyboard>
+                                        <DoubleAnimation Storyboard.TargetName="Slide" Storyboard.TargetProperty="X" From="-16" To="0" Duration="0:0:0.16">
+                                            <DoubleAnimation.EasingFunction>
+                                                <CubicEase EasingMode="EaseOut"/>
+                                            </DoubleAnimation.EasingFunction>
+                                        </DoubleAnimation>
                                     </Storyboard>
                                 </BeginStoryboard>
                             </Trigger.ExitActions>

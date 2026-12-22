@@ -18,51 +18,73 @@ public sealed class SnippetStore
 
     public IReadOnlyList<SnippetEntry> List(string? query = null, int limit = 200)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT id, title, body, uses, updated FROM snippets
-            WHERE icontains(title, $q) OR icontains(body, $q)
-            ORDER BY uses DESC, updated DESC
-            LIMIT $limit
-            """;
-        command.Parameters.AddWithValue("$q", query?.Trim() ?? "");
-        command.Parameters.AddWithValue("$limit", limit);
-        var list = new List<SnippetEntry>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        var q = query?.Trim() ?? "";
+        lock (_database.SyncRoot)
         {
-            list.Add(new SnippetEntry(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                reader.GetInt32(3),
-                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)).LocalDateTime));
-        }
+            using var command = _database.Connection.CreateCommand();
+            if (q.Length == 0)
+            {
+                command.CommandText =
+                    """
+                    SELECT id, title, body, uses, updated FROM snippets
+                    ORDER BY uses DESC, updated DESC
+                    LIMIT $limit
+                    """;
+            }
+            else
+            {
+                command.CommandText =
+                    """
+                    SELECT id, title, body, uses, updated FROM snippets
+                    WHERE icontains(title, $q) OR icontains(body, $q)
+                    ORDER BY uses DESC, updated DESC
+                    LIMIT $limit
+                    """;
+                command.Parameters.AddWithValue("$q", q);
+            }
 
-        return list;
+            command.Parameters.AddWithValue("$limit", limit);
+            var list = new List<SnippetEntry>();
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new SnippetEntry(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetInt32(3),
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(4)).LocalDateTime));
+            }
+
+            return list;
+        }
     }
 
     public long Save(long? id, string title, string body)
     {
         var text = body ?? "";
         var name = string.IsNullOrWhiteSpace(title) ? DefaultTitle(text) : title.Trim();
-        using var command = _database.Connection.CreateCommand();
-        command.Parameters.AddWithValue("$title", name);
-        command.Parameters.AddWithValue("$body", text);
-        command.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         long result;
-        if (id is null)
+
+        lock (_database.SyncRoot)
         {
-            command.CommandText = "INSERT INTO snippets (title, body, uses, updated) VALUES ($title, $body, 0, $updated); SELECT last_insert_rowid();";
-            result = Convert.ToInt64(command.ExecuteScalar() ?? 0L);
-        }
-        else
-        {
-            command.CommandText = "UPDATE snippets SET title = $title, body = $body, updated = $updated WHERE id = $id";
-            command.Parameters.AddWithValue("$id", id.Value);
-            command.ExecuteNonQuery();
-            result = id.Value;
+            using var command = _database.Connection.CreateCommand();
+            command.Parameters.AddWithValue("$title", name);
+            command.Parameters.AddWithValue("$body", text);
+            command.Parameters.AddWithValue("$updated", updated);
+            if (id is null)
+            {
+                command.CommandText = "INSERT INTO snippets (title, body, uses, updated) VALUES ($title, $body, 0, $updated) RETURNING id";
+                result = Convert.ToInt64(command.ExecuteScalar() ?? 0L);
+            }
+            else
+            {
+                command.CommandText = "UPDATE snippets SET title = $title, body = $body, updated = $updated WHERE id = $id";
+                command.Parameters.AddWithValue("$id", id.Value);
+                command.ExecuteNonQuery();
+                result = id.Value;
+            }
         }
 
         Changed?.Invoke();
@@ -71,20 +93,27 @@ public sealed class SnippetStore
 
     public void Delete(long id)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText = "DELETE FROM snippets WHERE id = $id";
-        command.Parameters.AddWithValue("$id", id);
-        command.ExecuteNonQuery();
+        lock (_database.SyncRoot)
+        {
+            using var command = _database.Connection.CreateCommand();
+            command.CommandText = "DELETE FROM snippets WHERE id = $id";
+            command.Parameters.AddWithValue("$id", id);
+            command.ExecuteNonQuery();
+        }
+
         Changed?.Invoke();
     }
 
     /// <summary>Шаблон вставили: он поднимается в списке.</summary>
     public void MarkUsed(long id)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText = "UPDATE snippets SET uses = uses + 1 WHERE id = $id";
-        command.Parameters.AddWithValue("$id", id);
-        command.ExecuteNonQuery();
+        lock (_database.SyncRoot)
+        {
+            using var command = _database.Connection.CreateCommand();
+            command.CommandText = "UPDATE snippets SET uses = uses + 1 WHERE id = $id";
+            command.Parameters.AddWithValue("$id", id);
+            command.ExecuteNonQuery();
+        }
     }
 
     /// <summary>

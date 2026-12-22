@@ -3,9 +3,23 @@ using Island.Platform.Native;
 
 namespace Island.Platform.Shell;
 
+/// <summary>Прямоугольник окна в физических пикселях экрана (Win32 RECT).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct RECT
+{
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+
+    public readonly int Width => Right - Left;
+
+    public readonly int Height => Bottom - Top;
+}
+
 /// <summary>
 /// Стили оверлея: не активируется по щелчку, не попадает в Alt+Tab, может пропускать клики сквозь себя.
-/// Здесь же горячие клавиши и скрытие окна от записи экрана.
+/// Здесь же горячие клавиши, скрытие от записи экрана и атрибуты DWM (тёмный заголовок, скругления, фон).
 /// </summary>
 public static class WindowChrome
 {
@@ -41,8 +55,8 @@ public static class WindowChrome
         if (updated == style)
             return;
 
+        // WS_EX_TRANSPARENT действует на hit-testing сразу — SWP_FRAMECHANGED тут не нужен и только дёргает DWM.
         NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GwlExStyle, new IntPtr(updated));
-        FrameChanged(hwnd);
     }
 
     /// <summary>Скрывает окно от снимков и записи экрана (Windows 10 2004 и новее).</summary>
@@ -65,7 +79,52 @@ public static class WindowChrome
 
     public static (int Left, int Top, int Right, int Bottom) Bounds(IntPtr hwnd)
     {
-        return GetWindowRect(hwnd, out var rect) ? (rect.Left, rect.Top, rect.Right, rect.Bottom) : (0, 0, 0, 0);
+        return NativeMethods.GetWindowRect(hwnd, out var rect) ? (rect.Left, rect.Top, rect.Right, rect.Bottom) : (0, 0, 0, 0);
+    }
+
+    /// <summary>Видимые границы окна без невидимой тени рамки (DWMWA_EXTENDED_FRAME_BOUNDS, с откатом на GetWindowRect).</summary>
+    public static bool GetExtendedFrameBounds(IntPtr hwnd, out RECT rect)
+    {
+        if (NativeMethods.DwmGetWindowAttributeRect(hwnd, NativeMethods.DwmwaExtendedFrameBounds, out var native, Marshal.SizeOf<NativeMethods.NativeRect>()) == 0
+            || NativeMethods.GetWindowRect(hwnd, out native))
+        {
+            rect = new RECT { Left = native.Left, Top = native.Top, Right = native.Right, Bottom = native.Bottom };
+            return true;
+        }
+
+        rect = default;
+        return false;
+    }
+
+    /// <summary>Включает или выключает тёмный системный заголовок окна (Windows 10 1809+ / Windows 11).</summary>
+    public static void SetImmersiveDarkMode(IntPtr hwnd, bool dark)
+    {
+        if (hwnd == IntPtr.Zero)
+            return;
+
+        var value = dark ? 1 : 0;
+        if (NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DwmwaUseImmersiveDarkMode, ref value, sizeof(int)) != 0)
+            NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DwmwaUseImmersiveDarkModeLegacy, ref value, sizeof(int));
+    }
+
+    /// <summary>Задаёт стиль скругления углов окна на Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE: 0..3).</summary>
+    public static void SetCornerPreference(IntPtr hwnd, int pref)
+    {
+        if (hwnd == IntPtr.Zero || Environment.OSVersion.Version.Build < 22000)
+            return;
+
+        var value = pref;
+        NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DwmwaWindowCornerPreference, ref value, sizeof(int));
+    }
+
+    /// <summary>Задаёт системный материал фона окна на Windows 11 22H2+ (DWMWA_SYSTEMBACKDROP_TYPE: 0..4).</summary>
+    public static void SetSystemBackdrop(IntPtr hwnd, int backdropType)
+    {
+        if (hwnd == IntPtr.Zero || Environment.OSVersion.Version.Build < 22621)
+            return;
+
+        var value = backdropType;
+        NativeMethods.DwmSetWindowAttribute(hwnd, NativeMethods.DwmwaSystemBackdropType, ref value, sizeof(int));
     }
 
     /// <summary>Возвращает окно наверх стопки «поверх всех»: панель задач и другие оверлеи могут его перекрыть.</summary>
@@ -87,7 +146,7 @@ public static class WindowChrome
     /// поэтому вместе с ним окну задаётся область по форме острова — <see cref="SetShape"/>.
     /// </summary>
     /// <param name="tint">Оттенок стекла в формате AARRGGBB.</param>
-    public static void SetBlurBehind(IntPtr hwnd, bool enabled, uint tint = 0x66000000)
+    public static unsafe void SetBlurBehind(IntPtr hwnd, bool enabled, uint tint = 0x66000000)
     {
         // Акрил есть с Windows 10 1803; на более старых сборках остаётся простое размытие.
         var acrylic = Environment.OSVersion.Version.Build >= 17134;
@@ -103,18 +162,13 @@ public static class WindowChrome
             Animation = 0
         };
 
-        var size = Marshal.SizeOf<AccentPolicy>();
-        var pointer = Marshal.AllocHGlobal(size);
-        try
+        var data = new CompositionAttributeData
         {
-            Marshal.StructureToPtr(policy, pointer, false);
-            var data = new CompositionAttributeData { Attribute = 19, Data = pointer, Size = size };
-            SetWindowCompositionAttribute(hwnd, ref data);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(pointer);
-        }
+            Attribute = 19,
+            Data = (IntPtr)(&policy),
+            Size = sizeof(AccentPolicy)
+        };
+        SetWindowCompositionAttribute(hwnd, ref data);
     }
 
     /// <summary>Обрезает окно по многоугольнику (физические пиксели от левого верхнего угла окна).</summary>
@@ -177,7 +231,4 @@ public static class WindowChrome
 
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hwnd, out NativeMethods.NativeRect rect);
 }

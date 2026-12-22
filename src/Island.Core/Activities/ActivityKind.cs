@@ -16,5 +16,8 @@ public enum ActivityKind
     Pomodoro,
 
     /// <summary>Перерыв помодоро.</summary>
-    Break
+    Break,
+
+    /// <summary>Секундомер.</summary>
+    Stopwatch
 }

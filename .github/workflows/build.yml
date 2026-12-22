@@ -38,9 +38,23 @@ jobs:
           dotnet publish src/Island.App/Island.App.csproj -c Release -r win-x64 --self-contained false -p:Version=$version -o publish --nologo
           Compress-Archive -Path publish/* -DestinationPath Island-x64.zip
 
+      # Остров ставит только подписанные обновления: без Island-x64.zip.sig выпуск для него не существует.
+      # Закрытый ключ (tools/license/update-private.key) лежит в секрете репозитория ISLAND_UPDATE_KEY.
+      - name: Подпись выпуска
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          ISLAND_UPDATE_KEY: ${{ secrets.ISLAND_UPDATE_KEY }}
+        run: |
+          if (-not $env:ISLAND_UPDATE_KEY) { throw "Не задан секрет ISLAND_UPDATE_KEY: выпуск без подписи самообновление не примет." }
+          dotnet run --project tools/Island.Keygen -c Release -- sign Island-x64.zip "${{ github.ref_name }}"
+          if ($LASTEXITCODE -ne 0) { throw "Подписать выпуск не удалось." }
+
       - name: Выпуск
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: Island-x64.zip
+          files: |
+            Island-x64.zip
+            Island-x64.zip.sig
           generate_release_notes: true

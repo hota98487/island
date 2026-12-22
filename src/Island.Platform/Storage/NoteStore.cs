@@ -12,54 +12,76 @@ public sealed class NoteStore
 
     public IReadOnlyList<NoteEntry> List(string? query = null)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText =
-            """
-            SELECT id, title, body, updated FROM notes
-            WHERE icontains(title, $q) OR icontains(body, $q)
-            ORDER BY updated DESC
-            """;
-        command.Parameters.AddWithValue("$q", query?.Trim() ?? "");
-        var list = new List<NoteEntry>();
-        using var reader = command.ExecuteReader();
-        while (reader.Read())
+        var q = query?.Trim() ?? "";
+        lock (_database.SyncRoot)
         {
-            list.Add(new NoteEntry(
-                reader.GetInt64(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)).LocalDateTime));
-        }
+            using var command = _database.Connection.CreateCommand();
+            if (q.Length == 0)
+            {
+                command.CommandText = "SELECT id, title, body, updated FROM notes ORDER BY updated DESC";
+            }
+            else
+            {
+                command.CommandText =
+                    """
+                    SELECT id, title, body, updated FROM notes
+                    WHERE icontains(title, $q) OR icontains(body, $q)
+                    ORDER BY updated DESC
+                    """;
+                command.Parameters.AddWithValue("$q", q);
+            }
 
-        return list;
+            var list = new List<NoteEntry>();
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                list.Add(new NoteEntry(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)).LocalDateTime));
+            }
+
+            return list;
+        }
     }
 
     public long Save(long? id, string title, string body)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.Parameters.AddWithValue("$title", string.IsNullOrWhiteSpace(title) ? "Заметка" : title.Trim());
-        command.Parameters.AddWithValue("$body", body ?? "");
-        command.Parameters.AddWithValue("$updated", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        if (id is null)
-        {
-            command.CommandText = "INSERT INTO notes (title, body, updated) VALUES ($title, $body, $updated)";
-            command.ExecuteNonQuery();
-            command.CommandText = "SELECT last_insert_rowid()";
-            command.Parameters.Clear();
-            return (long)(command.ExecuteScalar() ?? 0L);
-        }
+        var normalizedTitle = string.IsNullOrWhiteSpace(title) ? "Заметка" : title.Trim();
+        var normalizedBody = body ?? "";
+        var updated = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        command.CommandText = "UPDATE notes SET title = $title, body = $body, updated = $updated WHERE id = $id";
-        command.Parameters.AddWithValue("$id", id.Value);
-        command.ExecuteNonQuery();
-        return id.Value;
+        lock (_database.SyncRoot)
+        {
+            using var command = _database.Connection.CreateCommand();
+            command.Parameters.AddWithValue("$title", normalizedTitle);
+            command.Parameters.AddWithValue("$body", normalizedBody);
+            command.Parameters.AddWithValue("$updated", updated);
+            if (id is null)
+            {
+                command.CommandText = "INSERT INTO notes (title, body, updated) VALUES ($title, $body, $updated) RETURNING id";
+                return Convert.ToInt64(command.ExecuteScalar() ?? 0L);
+            }
+
+            command.CommandText = "UPDATE notes SET title = $title, body = $body, updated = $updated WHERE id = $id";
+            command.Parameters.AddWithValue("$id", id.Value);
+            command.ExecuteNonQuery();
+            return id.Value;
+        }
     }
 
-    public void Delete(long id)
+    public NoteEntry? Delete(long id)
     {
-        using var command = _database.Connection.CreateCommand();
-        command.CommandText = "DELETE FROM notes WHERE id = $id";
-        command.Parameters.AddWithValue("$id", id);
-        command.ExecuteNonQuery();
+        lock (_database.SyncRoot)
+        {
+            using var command = _database.Connection.CreateCommand();
+            command.CommandText = "DELETE FROM notes WHERE id = $id RETURNING id, title, body, updated";
+            command.Parameters.AddWithValue("$id", id);
+            using var reader = command.ExecuteReader();
+            return reader.Read()
+                ? new NoteEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3)).LocalDateTime)
+                : null;
+        }
     }
 }

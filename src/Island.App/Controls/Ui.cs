@@ -16,107 +16,116 @@ namespace Island.App.Controls;
 /// </summary>
 internal static class Icons
 {
-    public const string Previous = "";
-    public const string Play = "";
-    public const string Pause = "";
-    public const string Next = "";
-    public const string Home = "";
-    public const string Chat = "";
-    public const string Pin = "";
-    public const string Pinned = "";
-    public const string Settings = "";
-    public const string Close = "";
-    public const string Add = "";
-    public const string Delete = "";
-    public const string Copy = "";
-    public const string Paste = "";
-    public const string Save = "";
-    public const string Search = "";
-    public const string Send = "";
-    public const string Attach = "";
-    public const string Stop = "";
-    public const string Refresh = "";
-    public const string Back = "";
-    public const string More = "";
-    public const string Edit = "";
-    public const string Undo = "";
-    public const string Folder = "";
-    public const string Document = "";
-    public const string Picture = "";
-    public const string Link = "";
-    public const string Globe = "";
-    public const string History = "";
-    public const string Clock = "";
-    public const string Timer = "";
-    public const string Microphone = "";
-    public const string Camera = "";
-    public const string Video = "";
-    public const string Volume = "";
-    public const string Mute = "";
-    public const string Wifi = "";
-    public const string Bluetooth = "";
-    public const string Vpn = "";
-    public const string Moon = "";
-    public const string Sun = "";
-    public const string Lock = "";
-    public const string Download = "";
-    public const string Share = "";
-    public const string Star = "";
-    public const string Emoji = "";
-    public const string Color = "";
-    public const string Eyedropper = "";
-    public const string Qr = "";
-    public const string Crop = "";
-    public const string FullScreen = "";
-    public const string Record = "";
-    public const string TextScan = "";
-    public const string PlainText = "";
-    public const string Command = "";
-    public const string Clipboard = "";
-    public const string Shelf = "";
-    public const string Note = "";
-    public const string Control = "";
-    public const string Bulb = "";
-    public const string Check = "";
-    public const string ChevronDown = "";
-    public const string ChevronRight = "";
-    public const string ChevronUp = "";
-    public const string Info = "";
-    public const string Warning = "";
-    public const string Music = "";
-    public const string Arrow = "";
-    public const string Rectangle = "";
-    public const string Highlight = "";
-    public const string Pen = "";
-    public const string Blur = "";
-    public const string Text = "";
-    public const string App = "";
-    public const string Calculator = "";
-    public const string Bell = "";
-    public const string Battery = "";
-    public const string Keyboard = "";
-    public const string Robot = "";
-    public const string OpenExternal = "";
-    public const string Sparkle = "";
-    public const string Update = "";
-    public const string Key = "";
+    public const string Previous = "\uE892";
+    public const string Play = "\uE768";
+    public const string Pause = "\uE769";
+    public const string Next = "\uE893";
+    public const string Home = "\uE80F";
+    public const string Chat = "\uE8BD";
+    public const string Pin = "\uE718";
+    public const string Pinned = "\uE840";
+    public const string Settings = "\uE713";
+    public const string Close = "\uE711";
+    public const string Add = "\uE710";
+    public const string Delete = "\uE74D";
+    public const string Copy = "\uE8C8";
+    public const string Paste = "\uE77F";
+    public const string Save = "\uE74E";
+    public const string Search = "\uE721";
+    public const string Send = "\uE724";
+    public const string Attach = "\uE723";
+    public const string Stop = "\uE71A";
+    public const string Refresh = "\uE72C";
+    public const string Back = "\uE72B";
+    public const string More = "\uE712";
+    public const string Edit = "\uE70F";
+    public const string Undo = "\uE7A7";
+    public const string Redo = "\uE7A6";
+    public const string Folder = "\uE8B7";
+    public const string Document = "\uE8A5";
+    public const string Picture = "\uEB9F";
+    public const string Link = "\uE71B";
+    public const string Globe = "\uE774";
+    public const string History = "\uE81C";
+    public const string Clock = "\uE823";
+    public const string Timer = "\uE916";
+    public const string Microphone = "\uE720";
+    public const string Mic = "\uE720";
+    public const string MicOff = "\uEC54";
+    public const string Camera = "\uE722";
+    public const string Video = "\uE714";
+    public const string Volume = "\uE767";
+    public const string Mute = "\uE74F";
+    public const string Wifi = "\uE701";
+    public const string Bluetooth = "\uE702";
+    public const string Vpn = "\uE705";
+    public const string Moon = "\uE708";
+    public const string Sun = "\uE706";
+    public const string Lock = "\uE72E";
+    public const string Download = "\uE896";
+    public const string Share = "\uE72D";
+    public const string Star = "\uE734";
+    public const string Emoji = "\uE76E";
+    public const string Color = "\uE790";
+    public const string Eyedropper = "\uEF3C";
+    public const string Qr = "\uED14";
+    public const string Crop = "\uE7A8";
+    public const string FullScreen = "\uE740";
+    public const string Record = "\uE7C8";
+    public const string TextScan = "\uE8D2";
+    public const string PlainText = "\uE8E9";
+    public const string Command = "\uE756";
+    public const string Clipboard = "\uF0E3";
+    public const string Shelf = "\uE8F1";
+    public const string Note = "\uE70B";
+    public const string Control = "\uE9E9";
+    public const string Bulb = "\uEA80";
+    public const string Check = "\uE73E";
+    public const string ChevronDown = "\uE70D";
+    public const string ChevronRight = "\uE76C";
+    public const string ChevronUp = "\uE70E";
+    public const string Info = "\uE946";
+    public const string Warning = "\uE7BA";
+    public const string Music = "\uE8D6";
+    public const string Arrow = "\uE8AD";
+    public const string Rectangle = "\uE739";
+    public const string Highlight = "\uE7E6";
+    public const string Pen = "\uED63";
+    public const string Blur = "\uE7B3";
+    public const string Text = "\uE8D2";
+    public const string App = "\uE71D";
+    public const string Calculator = "\uE8EF";
+    public const string Bell = "\uEA8F";
+    public const string Battery = "\uE83F";
+    public const string Bolt = "\uE945";
+    public const string Keyboard = "\uE765";
+    public const string Robot = "\uE99A";
+    public const string OpenExternal = "\uE8A7";
+    public const string Sparkle = "\uE734";
+    public const string Update = "\uE777";
+    public const string Key = "\uE8D7";
+    public const string Profile = "\uE77B";
 
-    public const string Calendar = "";
-    public const string Phone = "";
-    public const string Widgets = "";
-    public const string Translate = "";
-    public const string Brightness = "";
-    public const string Speaker = "";
-    public const string Stats = "";
-    public const string Gallery = "";
-    public const string Forward = "";
-    public const string Mixer = "";
-    public const string Focus = "";
-    public const string Snippet = "";
-    public const string Leaf = "";
-    public const string Theme = "";
-    public const string DockLeft = "";
-    public const string DockRight = "";
+    public const string Calendar = "\uE787";
+    public const string Phone = "\uE8EA";
+    public const string Widgets = "\uE71D";
+    public const string Translate = "\uE8C1";
+    public const string Brightness = "\uE706";
+    public const string Speaker = "\uE7F5";
+    public const string Stats = "\uE9D9";
+    public const string Gallery = "\uEB9F";
+    public const string Forward = "\uE72A";
+    public const string Mixer = "\uE995";
+    public const string Focus = "\uE916";
+    public const string Snippet = "\uE8A1";
+    public const string Leaf = "\uE8BE";
+    public const string Theme = "\uE793";
+    public const string DockLeft = "\uE90C";
+    public const string DockRight = "\uE90D";
+
+    public const string Coffee = "\uEC32";
+    public const string Power = "\uE7E8";
+    public const string Swap = "\uE8AB";
 
     /// <summary>Все значки с именами — для листа проверки шрифта.</summary>
     public static IEnumerable<(string Name, string Glyph)> All()
@@ -143,10 +152,17 @@ internal static class Ui
 
     public static readonly SolidColorBrush Text = Mutable(0xF5, 0xF5, 0xF7);
     public static readonly SolidColorBrush Muted = Mutable(0xA1, 0xA1, 0xA8);
-    public static readonly SolidColorBrush Faint = Mutable(0x6C, 0x6C, 0x72);
+    public static readonly SolidColorBrush Faint = Mutable(0x8E, 0x8E, 0x95);
     public static readonly SolidColorBrush Chip = Mutable(0xFF, 0xFF, 0xFF, 0x16);
     public static readonly SolidColorBrush ChipHover = Mutable(0xFF, 0xFF, 0xFF, 0x26);
     public static readonly SolidColorBrush Stroke = Mutable(0xFF, 0xFF, 0xFF, 0x1C);
+
+    /// <summary>Тонкая обводка карточек: слегка высвечивает края в тёмной и мягко отделяет белые карточки в светлой теме.</summary>
+    public static readonly SolidColorBrush Border = Mutable(0xFF, 0xFF, 0xFF, 0x16);
+
+    /// <summary>Подложка карточек: полупрозрачная в тёмной теме, чистая белая приподнятая в светлой.</summary>
+    public static readonly SolidColorBrush CardBack = Mutable(0xFF, 0xFF, 0xFF, 0x16);
+
     public static readonly SolidColorBrush Danger = Mutable(0xFF, 0x45, 0x3A);
     public static readonly SolidColorBrush Green = Mutable(0x30, 0xD1, 0x58);
     public static readonly SolidColorBrush Orange = Mutable(0xFF, 0x9F, 0x0A);
@@ -210,15 +226,17 @@ internal static class Ui
 
         Set(Text, light ? 0x1C1C1E : 0xF5F5F7);
         Set(Muted, light ? 0x5E5E63 : 0xA1A1A8);
-        Set(Faint, light ? 0x8E8E93 : 0x6C6C72);
+        Set(Faint, light ? 0x6B6B72 : 0x8E8E95);
         Set(Chip, light ? 0x0F000000 : 0x16FFFFFF, alpha: true);
         Set(ChipHover, light ? 0x1C000000 : 0x26FFFFFF, alpha: true);
-        Set(Stroke, light ? 0x1A000000 : 0x1CFFFFFF, alpha: true);
+        Set(Stroke, light ? 0x1A000000 : 0x22FFFFFF, alpha: true);
+        Set(Border, light ? 0x1C000000 : 0x20FFFFFF, alpha: true);
+        Set(CardBack, light ? 0xFFFFFFFF : 0x18FFFFFF, alpha: true);
         Set(Danger, light ? 0xFF3B30 : 0xFF453A);
         Set(Green, light ? 0x28B24B : 0x30D158);
         Set(Orange, light ? 0xF08A00 : 0xFF9F0A);
-        Set(Field, light ? 0xFFFFFF : 0x2C2C2E);
-        Set(Tile, light ? 0xE3E3E8 : 0x2C2C2E);
+        Set(Field, light ? 0xE8E8EE : 0x2C2C2E);
+        Set(Tile, light ? 0xFFFFFF : 0x303037);
         Set(Surface, light ? 0xFFFFFF : 0x2C2C2E);
         Set(SurfaceStroke, light ? 0x22000000 : 0x34FFFFFF, alpha: true);
         Set(ToastBack, light ? 0xFFFFFF : 0x3A3A3C);
@@ -235,24 +253,33 @@ internal static class Ui
         Set(EyeRim, light ? 0x40000000 : 0x00000000, alpha: true);
 
         // Ресурсы для стилей из IslandTheme.xaml.
-        var resources = Application.Current.Resources;
-        resources["IslandText"] = Copy(Text);
-        resources["IslandMuted"] = Copy(Muted);
-        resources["IslandFaint"] = Copy(Faint);
-        resources["IslandChip"] = Copy(Chip);
-        resources["IslandChipHover"] = Copy(ChipHover);
-        resources["IslandStroke"] = Copy(Stroke);
-        resources["IslandField"] = Copy(Field);
-        resources["IslandWindow"] = Copy(WindowBack);
-        resources["IslandSurface"] = Copy(Surface);
-        resources["IslandSurfaceStroke"] = Copy(SurfaceStroke);
-        resources["IslandHoverSoft"] = FrozenBrush(light ? 0x0A000000u : 0x12FFFFFFu);
-        resources["IslandPressSoft"] = FrozenBrush(light ? 0x14000000u : 0x20FFFFFFu);
-        resources["IslandScrollBar"] = FrozenBrush(light ? 0x33000000u : 0x38FFFFFFu);
-        resources["IslandScrollBarHover"] = FrozenBrush(light ? 0x5C000000u : 0x66FFFFFFu);
-        resources["IslandSliderTrack"] = FrozenBrush(light ? 0x24000000u : 0x2EFFFFFFu);
-        resources["IslandSwitchOff"] = FrozenBrush(light ? 0xFFD1D1D6u : 0xFF39393Du);
-        resources["IslandKnobStroke"] = FrozenBrush(light ? 0x26000000u : 0x00000000u);
+        if (Application.Current is not null)
+        {
+            var resources = Application.Current.Resources;
+            resources["IslandText"] = Copy(Text);
+            resources["IslandMuted"] = Copy(Muted);
+            resources["IslandFaint"] = Copy(Faint);
+            resources["IslandChip"] = Copy(Chip);
+            resources["IslandChipHover"] = Copy(ChipHover);
+            resources["IslandStroke"] = Copy(Stroke);
+            resources["IslandBorder"] = Copy(Border);
+            resources["IslandDanger"] = Copy(Danger);
+            resources["IslandGreen"] = Copy(Green);
+            resources["IslandOrange"] = Copy(Orange);
+            resources["IslandAccentText"] = Brushes.White;
+            resources["IslandField"] = Copy(Field);
+            resources["IslandWindow"] = Copy(WindowBack);
+            resources["IslandSurface"] = Copy(Surface);
+            resources["IslandSurfaceStroke"] = Copy(SurfaceStroke);
+            resources["IslandHoverSoft"] = FrozenBrush(light ? 0x0A000000u : 0x12FFFFFFu);
+            resources["IslandPressSoft"] = FrozenBrush(light ? 0x14000000u : 0x20FFFFFFu);
+            resources["IslandScrollBar"] = FrozenBrush(light ? 0x33000000u : 0x38FFFFFFu);
+            resources["IslandScrollBarHover"] = FrozenBrush(light ? 0x5C000000u : 0x66FFFFFFu);
+            resources["IslandSliderTrack"] = FrozenBrush(light ? 0x24000000u : 0x2EFFFFFFu);
+            resources["IslandSwitchOff"] = FrozenBrush(light ? 0xFFD1D1D6u : 0xFF39393Du);
+            resources["IslandKnobStroke"] = FrozenBrush(light ? 0x26000000u : 0x00000000u);
+            resources["IslandTabText"] = TabTextBrush();
+        }
 
         if (changed)
             ThemeChanged?.Invoke();
@@ -283,16 +310,42 @@ internal static class Ui
 
     private static SolidColorBrush Mutable(byte r, byte g, byte b, byte a = 255) => new(Color.FromArgb(a, r, g, b));
 
-    /// <summary>Акцент из настроек. Кисть общая, поэтому смена цвета сразу видна везде.</summary>
-    public static SolidColorBrush Accent => (SolidColorBrush)Application.Current.Resources["IslandAccent"];
+    private static readonly SolidColorBrush DefaultAccent = FrozenBrush(0xFF0A84FFu);
+    private static readonly SolidColorBrush DefaultAccentSoft = FrozenBrush(0x380A84FFu);
+
+    /// <summary>Акцент из настроек. Кисть заморожена и синхронизирована с ресурсами приложения.</summary>
+    public static SolidColorBrush Accent => Application.Current?.Resources["IslandAccent"] as SolidColorBrush ?? DefaultAccent;
+
+    /// <summary>Полупрозрачный акцент для мягких подложек и выделений.</summary>
+    public static SolidColorBrush AccentSoft => Application.Current?.Resources["IslandAccentSoft"] as SolidColorBrush ?? DefaultAccentSoft;
 
     public static Color AccentColor => Accent.Color;
 
-    /// <summary>Записывает акцент в ресурсы приложения.</summary>
+    /// <summary>Записывает замороженные кисти акцента в ресурсы приложения.</summary>
     public static void SetAccent(Color color)
     {
-        Application.Current.Resources["IslandAccent"] = new SolidColorBrush(color);
-        Application.Current.Resources["IslandAccentSoft"] = new SolidColorBrush(Color.FromArgb(0x38, color.R, color.G, color.B));
+        var accent = new SolidColorBrush(color);
+        accent.Freeze();
+        var soft = new SolidColorBrush(Color.FromArgb(0x38, color.R, color.G, color.B));
+        soft.Freeze();
+        var hover = new SolidColorBrush(Mix(color, Colors.White, 0.16));
+        hover.Freeze();
+
+        if (Application.Current is null)
+            return;
+
+        var resources = Application.Current.Resources;
+        resources["IslandAccent"] = accent;
+        resources["IslandAccentSoft"] = soft;
+        resources["IslandAccentHover"] = hover;
+        resources["IslandTabText"] = TabTextBrush();
+    }
+
+    private static SolidColorBrush TabTextBrush()
+    {
+        var c = Accent.Color;
+        var text = IsLight ? Mix(c, Colors.Black, 0.12) : Mix(c, Colors.White, 0.28);
+        return FrozenBrush((uint)(text.A << 24 | text.R << 16 | text.G << 8 | text.B));
     }
 
     public static Style Style(string key) => (Style)Application.Current.FindResource(key);
@@ -319,6 +372,13 @@ internal static class Ui
         label.TextWrapping = TextWrapping.Wrap;
         label.TextTrimming = TextTrimming.None;
         return label;
+    }
+
+    /// <summary>Табличные цифры одинаковой ширины: часы, таймеры и счётчики не дёргаются каждую секунду.</summary>
+    public static TextBlock Tabular(this TextBlock tb)
+    {
+        System.Windows.Documents.Typography.SetNumeralAlignment(tb, FontNumeralAlignment.Tabular);
+        return tb;
     }
 
     public static TextBlock Icon(string glyph, double size = 16, Brush? brush = null)
@@ -391,14 +451,6 @@ internal static class Ui
         return new TextBox { Style = Style("IslandTextBox"), Tag = placeholder, Text = text };
     }
 
-    public static CheckBox Switch(string caption, bool value, Action<bool> changed)
-    {
-        var box = new CheckBox { Style = Style("IslandSwitch"), Content = caption, IsChecked = value };
-        box.Checked += (_, _) => changed(true);
-        box.Unchecked += (_, _) => changed(false);
-        return box;
-    }
-
     public static ScrollViewer Scroll(UIElement content, double maxHeight = double.PositiveInfinity)
     {
         return new ScrollViewer
@@ -434,7 +486,9 @@ internal static class Ui
             Child = child,
             CornerRadius = new CornerRadius(radius),
             Padding = padding ?? new Thickness(12),
-            Background = background ?? Chip
+            Background = background ?? CardBack,
+            BorderBrush = Border,
+            BorderThickness = new Thickness(1)
         };
     }
 
@@ -485,9 +539,14 @@ internal static class Ui
         if (encoded is null || encoded.Length == 0)
             return null;
 
+        using var stream = new MemoryStream(encoded, writable: false);
+        return DecodeImage(stream, decodeWidth);
+    }
+
+    private static BitmapSource? DecodeImage(Stream stream, int decodeWidth)
+    {
         try
         {
-            using var stream = new MemoryStream(encoded);
             var bitmap = new BitmapImage();
             bitmap.BeginInit();
             bitmap.CacheOption = BitmapCacheOption.OnLoad;
@@ -512,7 +571,8 @@ internal static class Ui
 
         try
         {
-            return Image(File.ReadAllBytes(path), decodeWidth);
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return DecodeImage(input, decodeWidth);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -571,6 +631,133 @@ internal static class Ui
     }
 
     public static string Hex(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
+
+    /// <summary>
+    /// Извлекает доминирующий насыщенный оттенок из обложки трека (быстрая выборка 16×16)
+    /// с ограничением HSL (S: 0.45..0.80, L: 0.48..0.65) для мягкого свечения и акцента плеера.
+    /// </summary>
+    public static Color? ExtractDominantColor(BitmapSource? source)
+    {
+        if (source is null || source.PixelWidth <= 0 || source.PixelHeight <= 0)
+            return null;
+
+        try
+        {
+            const int sampleSize = 16;
+            var scaleX = (double)sampleSize / source.PixelWidth;
+            var scaleY = (double)sampleSize / source.PixelHeight;
+            var scaled = new TransformedBitmap(source, new ScaleTransform(scaleX, scaleY));
+            var converted = new FormatConvertedBitmap(scaled, PixelFormats.Bgra32, null, 0);
+            var w = Math.Max(1, converted.PixelWidth);
+            var h = Math.Max(1, converted.PixelHeight);
+            var stride = w * 4;
+            var pixels = new byte[stride * h];
+            converted.CopyPixels(pixels, stride, 0);
+
+            const int bins = 24;
+            Span<double> weights = stackalloc double[bins];
+            Span<double> sumR = stackalloc double[bins];
+            Span<double> sumG = stackalloc double[bins];
+            Span<double> sumB = stackalloc double[bins];
+
+            for (var i = 0; i < pixels.Length; i += 4)
+            {
+                if (pixels[i + 3] < 128)
+                    continue;
+
+                var b = pixels[i];
+                var g = pixels[i + 1];
+                var r = pixels[i + 2];
+                RgbToHsl(r, g, b, out var hue, out var sat, out var light);
+                if (sat < 0.14 || light < 0.08 || light > 0.92)
+                    continue;
+
+                var bin = Math.Clamp((int)(hue * bins) % bins, 0, bins - 1);
+                var weight = sat * sat * (1.0 - Math.Abs(2.0 * light - 1.0));
+                weights[bin] += weight;
+                sumR[bin] += r * weight;
+                sumG[bin] += g * weight;
+                sumB[bin] += b * weight;
+            }
+
+            var best = -1;
+            var bestWeight = 0.0;
+            for (var i = 0; i < bins; i++)
+            {
+                if (weights[i] > bestWeight)
+                {
+                    bestWeight = weights[i];
+                    best = i;
+                }
+            }
+
+            if (best < 0 || bestWeight <= 0.001)
+                return null;
+
+            var avgR = (byte)Math.Clamp(Math.Round(sumR[best] / bestWeight), 0, 255);
+            var avgG = (byte)Math.Clamp(Math.Round(sumG[best] / bestWeight), 0, 255);
+            var avgB = (byte)Math.Clamp(Math.Round(sumB[best] / bestWeight), 0, 255);
+            RgbToHsl(avgR, avgG, avgB, out var bestH, out var bestS, out var bestL);
+            return HslToRgb(bestH, Math.Clamp(bestS, 0.45, 0.80), Math.Clamp(bestL, 0.48, 0.65));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or NotSupportedException or System.Runtime.InteropServices.COMException)
+        {
+            return null;
+        }
+    }
+
+    private static void RgbToHsl(byte rByte, byte gByte, byte bByte, out double h, out double s, out double l)
+    {
+        var r = rByte / 255.0;
+        var g = gByte / 255.0;
+        var b = bByte / 255.0;
+        var max = Math.Max(r, Math.Max(g, b));
+        var min = Math.Min(r, Math.Min(g, b));
+        l = (max + min) * 0.5;
+        var delta = max - min;
+        if (delta < 1e-6)
+        {
+            h = 0;
+            s = 0;
+            return;
+        }
+
+        s = l > 0.5 ? delta / (2.0 - max - min) : delta / (max + min);
+        if (max == r)
+            h = ((g - b) / delta + (g < b ? 6.0 : 0.0)) / 6.0;
+        else if (max == g)
+            h = ((b - r) / delta + 2.0) / 6.0;
+        else
+            h = ((r - g) / delta + 4.0) / 6.0;
+    }
+
+    private static Color HslToRgb(double h, double s, double l)
+    {
+        var q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+        var p = 2.0 * l - q;
+        var r = HueToRgb(p, q, h + 1.0 / 3.0);
+        var g = HueToRgb(p, q, h);
+        var b = HueToRgb(p, q, h - 1.0 / 3.0);
+        return Color.FromRgb(
+            (byte)Math.Clamp(Math.Round(r * 255.0), 0, 255),
+            (byte)Math.Clamp(Math.Round(g * 255.0), 0, 255),
+            (byte)Math.Clamp(Math.Round(b * 255.0), 0, 255));
+    }
+
+    private static double HueToRgb(double p, double q, double t)
+    {
+        if (t < 0)
+            t += 1.0;
+        if (t > 1)
+            t -= 1.0;
+        if (t < 1.0 / 6.0)
+            return p + (q - p) * 6.0 * t;
+        if (t < 0.5)
+            return q;
+        if (t < 2.0 / 3.0)
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    }
 
     // ── Время ────────────────────────────────────────────────────────────────
 

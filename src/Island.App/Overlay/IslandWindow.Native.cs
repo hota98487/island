@@ -7,6 +7,7 @@ using System.Windows.Media.Imaging;
 using Island.App.Controls;
 using Island.App.Host;
 using Island.Platform.Shell;
+using Island.Platform.Update;
 
 namespace Island.App.Overlay;
 
@@ -43,6 +44,11 @@ public partial class IslandWindow
             _dpiScale = args.NewDpi.DpiScaleY;
             _panelCache = null;
             _drawnWidth = double.NaN;
+
+            // Масштаб монитора мог смениться без смены разрешения — без этого Place() считал бы по старому.
+            var fresh = Island.Platform.Capture.ScreenCapture.Monitors().FirstOrDefault(monitor => monitor.Handle == _home.Handle);
+            if (fresh.Handle != IntPtr.Zero)
+                _home = fresh;
             Place();
         };
 
@@ -179,7 +185,7 @@ public partial class IslandWindow
                 if (action.StartsWith("page:", StringComparison.Ordinal))
                 {
                     var page = action[5..];
-                    if (_state.Mode == Core.State.IslandMode.Expanded && _panel.CurrentPage == page)
+                    if (_state.Mode == Core.State.IslandMode.Expanded && _panel?.CurrentPage == page)
                         Collapse();
                     else
                         OpenPinned(page);
@@ -195,14 +201,14 @@ public partial class IslandWindow
 
     private IReadOnlyList<TrayItem> BuildTrayMenu()
     {
-        var license = _services.License.Status.Describe();
         return
         [
-            new TrayItem("Island · " + license),
+            new TrayItem($"Island {UpdateService.CurrentVersion.ToString(3)}"),
             new TrayItem(""),
             new TrayItem("Открыть остров", () => OpenPinned("home")),
             new TrayItem("Закрепить раскрытым", TogglePin, Checked: IsPinned),
             new TrayItem("Не беспокоить", Actions.ToggleFocus, Checked: Options.FocusMode),
+            new TrayItem(TrayLabel(Actions.AwakeStatus() ?? "Не спать", "awake"), Actions.ToggleAwake, Checked: _services.Awake.IsOn),
             new TrayItem(TrayLabel("Командная строка", "command"), () => Actions.Run("command")),
             new TrayItem(TrayLabel(_services.Pomodoro.IsRunning ? "Помодоро: пауза" : "Помодоро: старт", "pomodoro-toggle"), Actions.TogglePomodoro),
             new TrayItem(""),

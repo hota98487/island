@@ -72,6 +72,10 @@ public sealed class IslandMotion
         if (opening == IsOpening)
             return;
 
+        // При развороте в полёте против текущего движения гасим инерцию, чтобы не было лишнего перелёта.
+        if ((opening && _open.Velocity < 0) || (!opening && _open.Velocity > 0))
+            _open.KillVelocity();
+
         // Раскрытие мягкое, закрытие быстрее и почти без перелёта.
         _open.Stiffness = opening ? 230 : 430;
         _open.Damping = opening ? 23.5 : 37;
@@ -80,6 +84,9 @@ public sealed class IslandMotion
 
     public void Step(double dt)
     {
+        if (dt <= 0)
+            return;
+
         var before = Height;
         _open.Step(dt);
         _pillWidth.Step(dt);

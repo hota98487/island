@@ -1,5 +1,8 @@
+using System.Collections;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Island.Platform.Native;
 
 namespace Island.Platform.Shell;
 
@@ -8,6 +11,34 @@ public sealed record AppEntry(string Name, string ShellId, bool InAppsFolder)
 {
     /// <summary>Имя для оболочки: по нему берётся значок и запускается приложение.</summary>
     public string ParsingName => InAppsFolder ? @"shell:AppsFolder\" + ShellId : ShellId;
+
+    /// <summary>Первые буквы слов названия («vsc» → Visual Studio Code), предвычислены один раз.</summary>
+    public string Initials { get; } = ComputeInitials(Name);
+
+    private static string ComputeInitials(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return "";
+
+        Span<char> buffer = stackalloc char[Math.Min(name.Length, 32)];
+        var count = 0;
+        var wordStart = true;
+        for (var i = 0; i < name.Length && count < buffer.Length; i++)
+        {
+            var ch = name[i];
+            if (ch is ' ' or '-' or '.')
+            {
+                wordStart = true;
+            }
+            else if (wordStart)
+            {
+                buffer[count++] = ch;
+                wordStart = false;
+            }
+        }
+
+        return count > 0 ? new string(buffer[..count]) : "";
+    }
 }
 
 /// <summary>
@@ -74,7 +105,7 @@ public sealed class AppCatalog
 
         var swapped = SwapLayout(text);
         return _entries
-            .Select(entry => (Entry: entry, Score: Math.Min(Math.Min(Score(entry.Name, text), Score(entry.Name, swapped) + 1), AliasScore(entry, text))))
+            .Select(entry => (Entry: entry, Score: Math.Min(Math.Min(Score(entry, text), Score(entry, swapped) + 1), AliasScore(entry, text))))
             .Where(pair => pair.Score < 100)
             .OrderBy(pair => pair.Score)
             .ThenBy(pair => pair.Entry.Name.Length)
@@ -87,10 +118,9 @@ public sealed class AppCatalog
     {
         try
         {
-            if (entry.InAppsFolder)
-                Process.Start(new ProcessStartInfo("explorer.exe", "\"" + entry.ParsingName + "\"") { UseShellExecute = false });
-            else
-                Process.Start(new ProcessStartInfo(entry.ShellId) { UseShellExecute = true });
+            using var process = entry.InAppsFolder
+                ? Process.Start(new ProcessStartInfo("explorer.exe", "\"" + entry.ParsingName + "\"") { UseShellExecute = false })
+                : Process.Start(new ProcessStartInfo(entry.ShellId) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -109,12 +139,12 @@ public sealed class AppCatalog
         {
             Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")
+            NativeMethods.GetDownloadsPath()
         };
         var found = new List<string>();
         foreach (var root in roots)
         {
-            if (!Directory.Exists(root))
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
                 continue;
             try
             {
@@ -140,30 +170,52 @@ public sealed class AppCatalog
         if (type is null)
             return list;
 
-        dynamic? shell = Activator.CreateInstance(type);
+        object? shell = Activator.CreateInstance(type);
         if (shell is null)
             return list;
 
+        object? folder = null;
+        object? items = null;
         try
         {
-            dynamic? folder = shell.NameSpace("shell:AppsFolder");
+            folder = ((dynamic)shell).NameSpace("shell:AppsFolder");
             if (folder is null)
                 return list;
 
-            foreach (dynamic item in folder.Items())
+            items = ((dynamic)folder).Items();
+            if (items is null)
+                return list;
+
+            foreach (var item in (IEnumerable)items)
             {
-                string name = item.Name ?? "";
-                string path = item.Path ?? "";
-                if (name.Length > 0 && path.Length > 0)
-                    list.Add(new AppEntry(name, path, InAppsFolder: true));
+                try
+                {
+                    dynamic entry = item;
+                    string name = entry.Name ?? "";
+                    string path = entry.Path ?? "";
+                    if (name.Length > 0 && path.Length > 0)
+                        list.Add(new AppEntry(name, path, InAppsFolder: true));
+                }
+                finally
+                {
+                    ReleaseCom(item);
+                }
             }
         }
         finally
         {
-            Marshal.FinalReleaseComObject(shell);
+            ReleaseCom(items);
+            ReleaseCom(folder);
+            ReleaseCom(shell);
         }
 
         return list;
+    }
+
+    private static void ReleaseCom(object? obj)
+    {
+        if (obj is not null && Marshal.IsComObject(obj))
+            Marshal.ReleaseComObject(obj);
     }
 
     private static List<AppEntry> FromStartMenu()
@@ -191,8 +243,9 @@ public sealed class AppCatalog
         return list;
     }
 
-    private static int Score(string name, string query)
+    private static int Score(AppEntry entry, string query)
     {
+        var name = entry.Name;
         if (name.StartsWith(query, StringComparison.CurrentCultureIgnoreCase))
             return name.Length == query.Length ? 0 : 1;
 
@@ -200,9 +253,8 @@ public sealed class AppCatalog
         if (index > 0)
             return char.IsLetterOrDigit(name[index - 1]) ? 20 : 5;
 
-        // Первые буквы слов: «vsc» → Visual Studio Code.
-        var initials = string.Concat(name.Split([' ', '-', '.'], StringSplitOptions.RemoveEmptyEntries).Select(word => word[0]));
-        return initials.StartsWith(query, StringComparison.CurrentCultureIgnoreCase) && query.Length > 1 ? 10 : 100;
+        // Первые буквы слов предвычислены заранее: «vsc» → Visual Studio Code.
+        return query.Length > 1 && entry.Initials.StartsWith(query, StringComparison.CurrentCultureIgnoreCase) ? 10 : 100;
     }
 
     /// <summary>
@@ -237,14 +289,165 @@ public sealed class AppCatalog
     }
 }
 
-/// <summary>Значки и миниатюры оболочки: файл, папка, ярлык, приложение из AppsFolder.</summary>
+/// <summary>
+/// Значки и миниатюры оболочки: файл, папка, ярлык, приложение из AppsFolder.
+/// Все обращения к IShellItemImageFactory выполняются на одном выделенном STA-потоке
+/// с ограниченным LRU-кэшем (до 96 элементов).
+/// </summary>
 public static class ShellThumbnail
 {
+    private const int MaxCacheEntries = 96;
+
     /// <summary>Картинка в формате BGRA с предумноженной альфой, строки сверху вниз.</summary>
     public sealed record ShellImage(int Width, int Height, byte[] Pixels);
 
+    private readonly record struct CacheKey(string ParsingName, int Size, bool IconOnly);
+
+    private sealed class CacheKeyComparer : IEqualityComparer<CacheKey>
+    {
+        public static readonly CacheKeyComparer Instance = new();
+
+        public bool Equals(CacheKey x, CacheKey y)
+            => x.Size == y.Size && x.IconOnly == y.IconOnly && string.Equals(x.ParsingName, y.ParsingName, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode(CacheKey obj)
+            => HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.ParsingName), obj.Size, obj.IconOnly);
+    }
+
+    private sealed class CacheEntry(CacheKey key, ShellImage? image)
+    {
+        public CacheKey Key { get; } = key;
+        public ShellImage? Image { get; set; } = image;
+    }
+
+    private sealed class WorkItem(string parsingName, int size, bool iconOnly, ManualResetEventSlim done)
+    {
+        public string ParsingName { get; } = parsingName;
+        public int Size { get; } = size;
+        public bool IconOnly { get; } = iconOnly;
+        public ManualResetEventSlim Done { get; } = done;
+        public ShellImage? Result { get; set; }
+    }
+
+    private static readonly object CacheGate = new();
+    private static readonly Dictionary<CacheKey, LinkedListNode<CacheEntry>> CacheMap = new(CacheKeyComparer.Instance);
+    private static readonly LinkedList<CacheEntry> CacheOrder = new();
+
+    private static readonly object WorkerGate = new();
+    private static readonly BlockingCollection<WorkItem> Queue = [];
+    private static Thread? _worker;
+    private static volatile int _workerThreadId;
+
+    /// <summary>Сбрасывает ограниченный LRU-кэш значков и миниатюр.</summary>
+    public static void ClearCache()
+    {
+        lock (CacheGate)
+        {
+            CacheMap.Clear();
+            CacheOrder.Clear();
+        }
+    }
+
     /// <param name="iconOnly">Истина — только значок типа файла, без чтения содержимого (быстрее).</param>
     public static ShellImage? Get(string parsingName, int size, bool iconOnly = false)
+    {
+        if (string.IsNullOrWhiteSpace(parsingName) || size <= 0)
+            return null;
+
+        var key = new CacheKey(parsingName, size, iconOnly);
+        lock (CacheGate)
+        {
+            if (CacheMap.TryGetValue(key, out var existing))
+            {
+                CacheOrder.Remove(existing);
+                CacheOrder.AddFirst(existing);
+                return existing.Value.Image;
+            }
+        }
+
+        ShellImage? image;
+        if (Environment.CurrentManagedThreadId == _workerThreadId)
+        {
+            image = GetCore(parsingName, size, iconOnly);
+        }
+        else
+        {
+            EnsureWorker();
+            using var done = new ManualResetEventSlim(false);
+            var item = new WorkItem(parsingName, size, iconOnly, done);
+            Queue.Add(item);
+            // Значок с сетевого или зависшего диска не должен навсегда повесить вызывающий поток.
+            image = done.Wait(TimeSpan.FromSeconds(5)) ? item.Result : null;
+        }
+
+        lock (CacheGate)
+        {
+            if (CacheMap.TryGetValue(key, out var node))
+            {
+                node.Value.Image = image;
+                CacheOrder.Remove(node);
+                CacheOrder.AddFirst(node);
+            }
+            else
+            {
+                var created = new LinkedListNode<CacheEntry>(new CacheEntry(key, image));
+                CacheOrder.AddFirst(created);
+                CacheMap[key] = created;
+                while (CacheMap.Count > MaxCacheEntries && CacheOrder.Last is { } oldest)
+                {
+                    CacheOrder.RemoveLast();
+                    CacheMap.Remove(oldest.Value.Key);
+                }
+            }
+        }
+
+        return image;
+    }
+
+    private static void EnsureWorker()
+    {
+        if (_worker is not null)
+            return;
+
+        lock (WorkerGate)
+        {
+            if (_worker is not null)
+                return;
+
+            var thread = new Thread(WorkerLoop)
+            {
+                IsBackground = true,
+                Name = "Island shell thumbnails"
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            _worker = thread;
+            thread.Start();
+        }
+    }
+
+    private static void WorkerLoop()
+    {
+        _workerThreadId = Environment.CurrentManagedThreadId;
+        foreach (var item in Queue.GetConsumingEnumerable())
+        {
+            ShellImage? image = null;
+            try
+            {
+                image = GetCore(item.ParsingName, item.Size, item.IconOnly);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine(ex);
+            }
+            finally
+            {
+                item.Result = image;
+                item.Done.Set();
+            }
+        }
+    }
+
+    private static ShellImage? GetCore(string parsingName, int size, bool iconOnly)
     {
         var iid = typeof(IShellItemImageFactory).GUID;
         if (SHCreateItemFromParsingName(parsingName, IntPtr.Zero, ref iid, out var factory) != 0 || factory is null)
@@ -309,7 +512,8 @@ public static class ShellThumbnail
         {
             if (bitmap != IntPtr.Zero)
                 DeleteObject(bitmap);
-            Marshal.ReleaseComObject(factory);
+            if (Marshal.IsComObject(factory))
+                Marshal.ReleaseComObject(factory);
         }
     }
 

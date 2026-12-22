@@ -70,6 +70,12 @@ internal sealed class ClipboardPage : PageBase
 
     protected override void Shown() => Reload();
 
+    protected override void Hidden()
+    {
+        _list.Children.Clear();
+        _aiBar.Children.Clear();
+    }
+
     internal FrameworkElement SearchBox => _search;
 
     private void Reload()
@@ -85,12 +91,20 @@ internal sealed class ClipboardPage : PageBase
 
         if (entries.Count == 0)
         {
-            _list.Children.Add(Empty(_search.Text.Length > 0
-                ? "Ничего не найдено."
-                : Services.Settings.Current.ClipboardHistory
-                    ? "Пока пусто. Скопируйте текст или картинку — они появятся здесь."
-                    : "История буфера выключена в настройках."));
+            UIElement state;
+            if (_search.Text.Length > 0)
+                state = EmptyState(Icons.Search, "Ничего не найдено", "Попробуйте другой запрос или сбросьте фильтр выше", boxHeight: 150);
+            else if (!Services.Settings.Current.ClipboardHistory)
+                state = EmptyState(Icons.Lock, "История буфера выключена", "Включите её в настройках «Данные и буфер», чтобы сохранять скопированное", boxHeight: 150);
+            else
+                state = EmptyState(Icons.Clipboard, "Буфер пока пуст", "Скопируйте текст или картинку — они появятся здесь. Щелчок вставляет запись в активное окно", boxHeight: 150);
+
+            _list.Children.Add(state);
         }
+
+        SetHeight(entries.Count == 0
+            ? FitListHeight(2, 154, 222, 272)
+            : FitListHeight(2, Math.Min(entries.Count, 7) * 50 + 8, 220, 372));
     }
 
     /// <summary>Полоска «последний текст → перевести, исправить, сократить, объяснить».</summary>

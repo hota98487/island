@@ -20,32 +20,39 @@ public static class OcrReader
     }
 
     /// <summary>Возвращает распознанный текст либо пустую строку, если на картинке ничего нет.</summary>
-    public static async Task<string> ReadAsync(CapturedImage image)
+    public static Task<string> ReadAsync(CapturedImage image)
     {
-        var engine = OcrEngine.TryCreateFromUserProfileLanguages()
-                     ?? OcrEngine.AvailableRecognizerLanguages.Select(OcrEngine.TryCreateFromLanguage).FirstOrDefault(candidate => candidate is not null)
-                     ?? OcrEngine.TryCreateFromLanguage(new Language("en-US"));
-        if (engine is null)
-            throw new InvalidOperationException("В Windows не установлен ни один языковой пакет распознавания текста.");
+        // Увеличение и копирование пикселей выполняются в пуле потоков, чтобы не фризить UI-поток.
+        return Task.Run(async () =>
+        {
+            if (image.Width <= 0 || image.Height <= 0 || image.Pixels.Length < image.Width * image.Height * 4)
+                return "";
 
-        // Мелкий интерфейсный шрифт движок читает плохо — увеличиваем вдвое, пока позволяет предел.
-        var limit = (int)OcrEngine.MaxImageDimension;
-        var source = image;
-        if (image.Height < 1400 && image.Width * 2 <= limit && image.Height * 2 <= limit)
-            source = ScreenCapture.Upscale(image, 2);
+            var engine = OcrEngine.TryCreateFromUserProfileLanguages()
+                         ?? OcrEngine.AvailableRecognizerLanguages.Select(OcrEngine.TryCreateFromLanguage).FirstOrDefault(candidate => candidate is not null)
+                         ?? OcrEngine.TryCreateFromLanguage(new Language("en-US"));
+            if (engine is null)
+                throw new InvalidOperationException("В Windows не установлен ни один языковой пакет распознавания текста.");
 
-        using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(
-            source.Pixels.AsBuffer(),
-            BitmapPixelFormat.Bgra8,
-            source.Width,
-            source.Height,
-            BitmapAlphaMode.Premultiplied);
-        var result = await engine.RecognizeAsync(bitmap);
+            // Мелкий интерфейсный шрифт движок читает плохо — увеличиваем вдвое, пока позволяет предел.
+            var limit = (int)OcrEngine.MaxImageDimension;
+            var source = image;
+            if (image.Height < 1400 && image.Width * 2 <= limit && image.Height * 2 <= limit)
+                source = ScreenCapture.Upscale(image, 2);
 
-        var builder = new StringBuilder();
-        foreach (var line in result.Lines)
-            builder.AppendLine(line.Text);
-        return builder.ToString().Trim();
+            using var bitmap = SoftwareBitmap.CreateCopyFromBuffer(
+                source.Pixels.AsBuffer(),
+                BitmapPixelFormat.Bgra8,
+                source.Width,
+                source.Height,
+                BitmapAlphaMode.Premultiplied);
+            var result = await engine.RecognizeAsync(bitmap);
+
+            var builder = new StringBuilder();
+            foreach (var line in result.Lines)
+                builder.AppendLine(line.Text);
+            return builder.ToString().Trim();
+        });
     }
 }
 
@@ -54,6 +61,9 @@ public static class QrTools
 {
     public static IReadOnlyList<string> Decode(CapturedImage image)
     {
+        if (image.Width <= 0 || image.Height <= 0 || image.Pixels.Length < image.Width * image.Height * 4)
+            return [];
+
         var reader = new BarcodeReaderGeneric
         {
             AutoRotate = true,
@@ -108,14 +118,14 @@ public static class QrTools
     {
         var source = new RGBLuminanceSource(image.Pixels, image.Width, image.Height, RGBLuminanceSource.BitmapFormat.BGRA32);
         var results = reader.DecodeMultiple(source);
-        if (results is null)
+        if (results is null || results.Length == 0)
         {
             var single = reader.Decode(source);
             if (single is not null)
                 results = [single];
         }
 
-        if (results is null)
+        if (results is null || results.Length == 0)
             return;
 
         foreach (var result in results)
@@ -125,20 +135,32 @@ public static class QrTools
         }
     }
 
+    /// <summary>Уменьшение вдвое с усреднением блоков 2×2 — без ступенчатого алиасинга на мелких модулях QR.</summary>
     private static CapturedImage Half(CapturedImage image)
     {
         var width = image.Width / 2;
         var height = image.Height / 2;
+        if (width <= 0 || height <= 0)
+            return image;
+
+        var src = image.Pixels;
+        var srcStride = image.Width * 4;
         var pixels = new byte[width * height * 4];
         for (var y = 0; y < height; y++)
         {
+            var row0 = (y * 2) * srcStride;
+            var row1 = row0 + srcStride;
+            var dstRow = y * width * 4;
             for (var x = 0; x < width; x++)
             {
-                var from = (y * 2 * image.Width + x * 2) * 4;
-                var to = (y * width + x) * 4;
-                pixels[to] = image.Pixels[from];
-                pixels[to + 1] = image.Pixels[from + 1];
-                pixels[to + 2] = image.Pixels[from + 2];
+                var c0 = row0 + x * 8;
+                var c1 = c0 + 4;
+                var c2 = row1 + x * 8;
+                var c3 = c2 + 4;
+                var to = dstRow + x * 4;
+                pixels[to] = (byte)((src[c0] + src[c1] + src[c2] + src[c3] + 2) >> 2);
+                pixels[to + 1] = (byte)((src[c0 + 1] + src[c1 + 1] + src[c2 + 1] + src[c3 + 1] + 2) >> 2);
+                pixels[to + 2] = (byte)((src[c0 + 2] + src[c1 + 2] + src[c2 + 2] + src[c3 + 2] + 2) >> 2);
                 pixels[to + 3] = 255;
             }
         }

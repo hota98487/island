@@ -1,9 +1,13 @@
+using System.Collections.Concurrent;
 using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Island.Core.Calendar;
 
 /// <param name="Source">Откуда событие: «Календарь», «Windows», «Напоминание».</param>
-public sealed record CalendarEvent(string Title, DateTime Start, DateTime End, bool AllDay, string Location, string Source);
+/// <param name="MeetingUrl">Ссылка на видеозвонок (Zoom, Google Meet, Teams, Телемост и др.), если найдена.</param>
+public sealed record CalendarEvent(string Title, DateTime Start, DateTime End, bool AllDay, string Location, string Source, string? MeetingUrl = null);
 
 /// <summary>
 /// Разбор календаря в формате iCalendar (.ics): так отдают события Google, Outlook, Яндекс
@@ -11,16 +15,19 @@ public sealed record CalendarEvent(string Title, DateTime Start, DateTime End, b
 /// внутри запрошенного окна. Поддержаны правила DAILY, WEEKLY (с BYDAY), MONTHLY и YEARLY
 /// с INTERVAL, COUNT и UNTIL; сложные правила вроде «второй вторник месяца» идут как ежемесячные.
 /// </summary>
-public static class Ics
+public static partial class Ics
 {
     private const int MaxOccurrences = 4000;
+    private const double MaxDurationSeconds = 365d * 86400;
+
+    private static readonly ConcurrentDictionary<string, TimeZoneInfo?> TimeZones = new(StringComparer.Ordinal);
 
     public static List<CalendarEvent> Parse(string text, DateTime from, DateTime to, string source)
     {
         var raw = ReadEvents(text);
 
-        // Перенесённая встреча серии приходит отдельным событием с RECURRENCE-ID:
-        // исходное время из серии нужно убрать, иначе встреча задвоится.
+        // Перенесённая или отменённая встреча серии приходит отдельным событием с RECURRENCE-ID:
+        // исходное время из серии нужно убрать, иначе встреча задвоится или останется отменённой.
         var moved = new HashSet<(string Uid, DateTime Time)>();
         foreach (var item in raw)
         {
@@ -31,20 +38,33 @@ public static class Ics
         var result = new List<CalendarEvent>();
         foreach (var item in raw)
         {
-            if (item.Start is not { } start)
+            if (item.Cancelled || item.Start is not { } start)
                 continue;
 
-            var length = item.End is { } end && end > start ? end - start : item.AllDay ? TimeSpan.FromDays(1) : TimeSpan.FromHours(1);
-            foreach (var occurrence in Occurrences(item, start, to))
+            var length = item.End is { } end && end > start
+                ? end - start
+                : item.Duration is { } duration && duration > TimeSpan.Zero
+                    ? duration
+                    : item.AllDay ? TimeSpan.FromDays(1) : TimeSpan.FromHours(1);
+
+            var meetingUrl = ExtractMeetingUrl(item.Url, item.Location, item.Description);
+            foreach (var occurrence in Occurrences(item, start, from, to, length))
             {
-                if (occurrence + length < from || occurrence > to)
+                if (occurrence + length <= from || occurrence > to)
                     continue;
                 if (item.Excluded.Contains(occurrence))
                     continue;
                 if (item.RecurrenceId is null && moved.Contains((item.Uid, occurrence)))
                     continue;
 
-                result.Add(new CalendarEvent(item.Title.Length > 0 ? item.Title : "Без названия", occurrence, occurrence + length, item.AllDay, item.Location, source));
+                result.Add(new CalendarEvent(
+                    item.Title.Length > 0 ? item.Title : "Без названия",
+                    occurrence,
+                    occurrence + length,
+                    item.AllDay,
+                    item.Location,
+                    source,
+                    meetingUrl));
             }
         }
 
@@ -52,7 +72,7 @@ public static class Ics
         return result;
     }
 
-    private static IEnumerable<DateTime> Occurrences(RawEvent item, DateTime start, DateTime windowEnd)
+    private static IEnumerable<DateTime> Occurrences(RawEvent item, DateTime start, DateTime windowStart, DateTime windowEnd, TimeSpan length)
     {
         if (item.Rule.Count == 0 || !item.Rule.TryGetValue("FREQ", out var frequency))
         {
@@ -60,19 +80,26 @@ public static class Ics
             yield break;
         }
 
-        var interval = item.Rule.TryGetValue("INTERVAL", out var intervalText) && int.TryParse(intervalText, out var parsed) && parsed > 0 ? parsed : 1;
-        var count = item.Rule.TryGetValue("COUNT", out var countText) && int.TryParse(countText, out var limit) ? limit : int.MaxValue;
+        var interval = item.Rule.TryGetValue("INTERVAL", out var intervalText) && int.TryParse(intervalText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed > 0 ? parsed : 1;
+        var count = item.Rule.TryGetValue("COUNT", out var countText) && int.TryParse(countText, NumberStyles.None, CultureInfo.InvariantCulture, out var limit) && limit >= 0 ? limit : int.MaxValue;
+        if (count == 0)
+            yield break;
+
         var until = item.Rule.TryGetValue("UNTIL", out var untilText) && ParseTime(untilText, null, out var untilTime, out var untilDateOnly)
             ? untilDateOnly ? untilTime.AddDays(1).AddSeconds(-1) : untilTime
             : DateTime.MaxValue;
         var stop = until < windowEnd ? until : windowEnd;
+        if (start > stop)
+            yield break;
+
+        var earliest = windowStart > DateTime.MinValue + length ? windowStart - length : DateTime.MinValue;
 
         var days = new List<DayOfWeek>();
         if (frequency == "WEEKLY" && item.Rule.TryGetValue("BYDAY", out var byDay))
         {
             foreach (var token in byDay.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
-                if (token.Length >= 2 && DayCodes.TryGetValue(token[^2..], out var day))
+                if (token.Length >= 2 && DayCodes.TryGetValue(token[^2..], out var day) && !days.Contains(day))
                     days.Add(day);
             }
         }
@@ -83,15 +110,47 @@ public static class Ics
             // Неделя считается с понедельника; внутри неё дни идут по порядку.
             var monday = start.Date.AddDays(-(((int)start.DayOfWeek + 6) % 7));
             days.Sort((left, right) => (((int)left + 6) % 7).CompareTo(((int)right + 6) % 7));
-            for (var week = 0; week < MaxOccurrences; week++)
+
+            long skipWeeks = 0;
+            if (earliest > start)
             {
-                var weekStart = monday.AddDays(7.0 * interval * week);
+                var weeksBehind = (long)Math.Floor((earliest.Date - monday).TotalDays / (7.0 * interval));
+                skipWeeks = Math.Max(0, weeksBehind - 1);
+            }
+
+            if (skipWeeks > 0)
+            {
+                var firstWeekCount = 0;
+                foreach (var day in days)
+                {
+                    if (monday.AddDays(((int)day + 6) % 7) + start.TimeOfDay >= start)
+                        firstWeekCount++;
+                }
+
+                var skipped = firstWeekCount + (skipWeeks - 1) * days.Count;
+                if (skipped >= count)
+                    yield break;
+
+                produced = (int)skipped;
+            }
+
+            for (var iter = 0; iter < MaxOccurrences; iter++)
+            {
+                var offsetDays = 7.0 * interval * (skipWeeks + iter);
+                if (offsetDays > (DateTime.MaxValue.Date - monday).TotalDays)
+                    yield break;
+
+                var weekStart = monday.AddDays(offsetDays);
                 if (weekStart > stop)
                     yield break;
 
                 foreach (var day in days)
                 {
-                    var occurrence = weekStart.AddDays(((int)day + 6) % 7) + start.TimeOfDay;
+                    var dayOffset = ((int)day + 6) % 7;
+                    if (dayOffset > (DateTime.MaxValue.Date - weekStart).TotalDays)
+                        yield break;
+
+                    var occurrence = weekStart.AddDays(dayOffset) + start.TimeOfDay;
                     if (occurrence < start)
                         continue;
                     if (occurrence > stop || produced >= count)
@@ -105,27 +164,130 @@ public static class Ics
             yield break;
         }
 
-        for (var step = 0; step < MaxOccurrences && produced < count; step++)
+        // Перематываем старую серию поближе к началу окна, чтобы события старше 11 лет не пропадали за MaxOccurrences.
+        long startStep = 0;
+        if (earliest > start)
         {
+            switch (frequency)
+            {
+                case "DAILY":
+                {
+                    var skip = Math.Max(0L, (long)Math.Floor((earliest - start).TotalDays / interval) - 1);
+                    if (skip >= count)
+                        yield break;
+                    startStep = skip;
+                    produced = (int)skip;
+                    break;
+                }
+                case "WEEKLY":
+                {
+                    var skip = Math.Max(0L, (long)Math.Floor((earliest - start).TotalDays / (7.0 * interval)) - 1);
+                    if (skip >= count)
+                        yield break;
+                    startStep = skip;
+                    produced = (int)skip;
+                    break;
+                }
+                case "MONTHLY":
+                {
+                    var monthsDiff = (earliest.Year - start.Year) * 12 + (earliest.Month - start.Month);
+                    var targetSkip = Math.Max(0, monthsDiff / interval - 1);
+                    if (count == int.MaxValue || start.Day <= 28)
+                    {
+                        if (targetSkip >= count)
+                            yield break;
+                        startStep = targetSkip;
+                        produced = targetSkip;
+                    }
+                    else
+                    {
+                        for (var s = 0; s < targetSkip; s++)
+                        {
+                            var totalMonths = (long)(start.Year - 1) * 12 + (start.Month - 1) + (long)interval * s;
+                            if (totalMonths > 9999L * 12 - 1)
+                                yield break;
+                            var y = (int)(totalMonths / 12) + 1;
+                            var m = (int)(totalMonths % 12) + 1;
+                            if (DateTime.DaysInMonth(y, m) >= start.Day && ++produced >= count)
+                                yield break;
+                        }
+                        startStep = targetSkip;
+                    }
+
+                    break;
+                }
+                case "YEARLY":
+                {
+                    var yearsDiff = earliest.Year - start.Year;
+                    var targetSkip = Math.Max(0, yearsDiff / interval - 1);
+                    if (count == int.MaxValue || !(start.Month == 2 && start.Day == 29))
+                    {
+                        if (targetSkip >= count)
+                            yield break;
+                        startStep = targetSkip;
+                        produced = targetSkip;
+                    }
+                    else
+                    {
+                        for (var s = 0; s < targetSkip; s++)
+                        {
+                            var y = (long)start.Year + (long)interval * s;
+                            if (y > 9999)
+                                yield break;
+                            if (DateTime.IsLeapYear((int)y) && ++produced >= count)
+                                yield break;
+                        }
+                        startStep = targetSkip;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        for (var iter = 0; iter < MaxOccurrences && produced < count; iter++)
+        {
+            var step = startStep + iter;
             DateTime occurrence;
             switch (frequency)
             {
                 case "DAILY":
-                    occurrence = start.AddDays((double)interval * step);
+                {
+                    var addDays = (double)interval * step;
+                    if (addDays > (DateTime.MaxValue - start).TotalDays)
+                        yield break;
+                    occurrence = start.AddDays(addDays);
                     break;
+                }
                 case "WEEKLY":
-                    occurrence = start.AddDays(7.0 * interval * step);
+                {
+                    var addDays = 7.0 * interval * step;
+                    if (addDays > (DateTime.MaxValue - start).TotalDays)
+                        yield break;
+                    occurrence = start.AddDays(addDays);
                     break;
+                }
                 case "MONTHLY":
-                    occurrence = start.AddMonths(interval * step);
+                {
+                    var addMonths = (long)interval * step;
+                    var totalMonths = (long)(start.Year - 1) * 12 + (start.Month - 1) + addMonths;
+                    if (totalMonths > 9999L * 12 - 1 || addMonths > int.MaxValue)
+                        yield break;
+                    occurrence = start.AddMonths((int)addMonths);
                     if (occurrence.Day != start.Day)
                         continue; // 31-е число есть не в каждом месяце
                     break;
+                }
                 case "YEARLY":
-                    occurrence = start.AddYears(interval * step);
+                {
+                    var addYears = (long)interval * step;
+                    if (start.Year + addYears > 9999)
+                        yield break;
+                    occurrence = start.AddYears((int)addYears);
                     if (occurrence.Day != start.Day)
                         continue; // 29 февраля
                     break;
+                }
                 default:
                     yield return start;
                     yield break;
@@ -191,6 +353,16 @@ public static class Ics
                 case "LOCATION":
                     current.Location = Unescape(value);
                     break;
+                case "DESCRIPTION":
+                    current.Description = Unescape(value);
+                    break;
+                case "URL":
+                    current.Url = Unescape(value);
+                    break;
+                case "STATUS":
+                    if (value.Equals("CANCELLED", StringComparison.OrdinalIgnoreCase))
+                        current.Cancelled = true;
+                    break;
                 case "DTSTART":
                     if (ParseTime(value, zone, out var start, out var dateOnly))
                     {
@@ -202,6 +374,10 @@ public static class Ics
                 case "DTEND":
                     if (ParseTime(value, zone, out var end, out _))
                         current.End = end;
+                    break;
+                case "DURATION":
+                    if (TryParseDuration(value, out var duration))
+                        current.Duration = duration;
                     break;
                 case "RECURRENCE-ID":
                     if (ParseTime(value, zone, out var original, out _))
@@ -252,7 +428,7 @@ public static class Ics
             yield return pending;
     }
 
-    /// <summary>Делит строку «ИМЯ;ПАРАМЕТР=значение:содержимое». Двоеточие внутри кавычек не считается.</summary>
+    /// <summary>Делит строку «ИМЯ;ПАРАМЕТР=значение:содержимое». Двоеточия и точки с запятой внутри кавычек не считаются.</summary>
     private static bool Split(string line, out string name, out Dictionary<string, string> parameters, out string value)
     {
         name = "";
@@ -274,17 +450,44 @@ public static class Ics
         if (colon <= 0)
             return false;
 
-        var head = line[..colon].Split(';');
-        name = head[0].Trim().ToUpperInvariant();
-        for (var i = 1; i < head.Length; i++)
+        var head = line.AsSpan(0, colon);
+        quoted = false;
+        var partStart = 0;
+        var first = true;
+        for (var i = 0; i <= head.Length; i++)
         {
-            var equals = head[i].IndexOf('=');
+            if (i < head.Length)
+            {
+                if (head[i] == '"')
+                {
+                    quoted = !quoted;
+                    continue;
+                }
+
+                if (head[i] != ';' || quoted)
+                    continue;
+            }
+
+            var segment = head[partStart..i];
+            partStart = i + 1;
+            if (first)
+            {
+                name = segment.Trim().ToString().ToUpperInvariant();
+                first = false;
+                continue;
+            }
+
+            var equals = segment.IndexOf('=');
             if (equals > 0)
-                parameters[head[i][..equals].Trim()] = head[i][(equals + 1)..].Trim().Trim('"');
+            {
+                var key = segment[..equals].Trim().ToString();
+                var paramValue = segment[(equals + 1)..].Trim().Trim('"').ToString();
+                parameters[key] = paramValue;
+            }
         }
 
         value = line[(colon + 1)..].Trim();
-        return true;
+        return name.Length > 0;
     }
 
     /// <summary>Время события в местном времени компьютера.</summary>
@@ -310,7 +513,7 @@ public static class Ics
             return true;
         }
 
-        if (!string.IsNullOrWhiteSpace(zone) && TimeZoneInfo.TryFindSystemTimeZoneById(zone, out var info))
+        if (!string.IsNullOrWhiteSpace(zone) && ResolveZone(zone) is { } info)
         {
             try
             {
@@ -327,9 +530,106 @@ public static class Ics
         return true;
     }
 
+    private static TimeZoneInfo? ResolveZone(string id) =>
+        TimeZones.GetOrAdd(id, static key => TimeZoneInfo.TryFindSystemTimeZoneById(key, out var info) ? info : null);
+
+    /// <summary>Разбирает ISO 8601 DURATION вида «P1W», «PT1H30M», «P2DT4H».</summary>
+    private static bool TryParseDuration(string value, out TimeSpan duration)
+    {
+        duration = TimeSpan.Zero;
+        var match = IsoDuration().Match(value.Trim());
+        if (!match.Success || match.Groups["sign"].Value == "-")
+            return false;
+
+        double totalSeconds = 0;
+        var hasPart = false;
+
+        bool AddGroup(string name, double scale)
+        {
+            var group = match.Groups[name];
+            if (!group.Success)
+                return true;
+            hasPart = true;
+            if (!double.TryParse(group.Value, NumberStyles.None, CultureInfo.InvariantCulture, out var num))
+                return false;
+            var added = num * scale;
+            if (!double.IsFinite(added) || totalSeconds + added > MaxDurationSeconds)
+                return false;
+            totalSeconds += added;
+            return true;
+        }
+
+        if (!AddGroup("w", 7 * 86400)
+            || !AddGroup("d", 86400)
+            || !AddGroup("h", 3600)
+            || !AddGroup("m", 60)
+            || !AddGroup("s", 1)
+            || !hasPart
+            || totalSeconds <= 0)
+            return false;
+
+        duration = TimeSpan.FromSeconds(totalSeconds);
+        return true;
+    }
+
+    /// <summary>Ищет первую ссылку на созвон (Zoom, Meet, Teams, Телемост, Jitsi, Webex, Discord) в полях события.</summary>
+    public static string? ExtractMeetingUrl(params string?[] fields)
+    {
+        foreach (var field in fields)
+        {
+            if (string.IsNullOrWhiteSpace(field))
+                continue;
+
+            var match = MeetingLink().Match(field);
+            if (!match.Success)
+                continue;
+
+            var candidate = match.Value.TrimEnd('.', ',', ';', ')', '>', ']', '\'', '"');
+            if (Uri.TryCreate(candidate, UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http")
+                return uri.AbsoluteUri;
+        }
+
+        return null;
+    }
+
     private static string Unescape(string value)
     {
-        return value.Replace("\\n", " ", StringComparison.OrdinalIgnoreCase).Replace("\\,", ",").Replace("\\;", ";").Replace("\\\\", "\\").Trim();
+        if (!value.Contains('\\'))
+            return value.Trim();
+
+        var builder = new StringBuilder(value.Length);
+        for (var i = 0; i < value.Length; i++)
+        {
+            if (value[i] == '\\' && i + 1 < value.Length)
+            {
+                var next = value[++i];
+                switch (next)
+                {
+                    case '\\':
+                        builder.Append('\\');
+                        break;
+                    case 'n':
+                    case 'N':
+                        builder.Append(' ');
+                        break;
+                    case ',':
+                        builder.Append(',');
+                        break;
+                    case ';':
+                        builder.Append(';');
+                        break;
+                    default:
+                        builder.Append('\\').Append(next);
+                        break;
+                }
+            }
+            else
+            {
+                builder.Append(value[i]);
+            }
+        }
+
+        return builder.ToString().Trim();
     }
 
     private static readonly Dictionary<string, DayOfWeek> DayCodes = new()
@@ -343,13 +643,23 @@ public static class Ics
         ["SU"] = DayOfWeek.Sunday
     };
 
+    [GeneratedRegex(@"^(?<sign>[+-])?P(?:(?<w>\d+)W|(?:(?<d>\d+)D)?(?:T(?:(?<h>\d+)H)?(?:(?<m>\d+)M)?(?:(?<s>\d+)S)?)?)$", RegexOptions.IgnoreCase)]
+    private static partial Regex IsoDuration();
+
+    [GeneratedRegex(@"https?://(?:(?:[a-z0-9-]+\.)*zoom\.us/(?:j|w|my)/[^\s<>'""()\[\]]+|meet\.google\.com/[^\s<>'""()\[\]]+|teams\.(?:microsoft|live)\.com/[^\s<>'""()\[\]]+|telemost\.yandex\.(?:ru|com)/[^\s<>'""()\[\]]+|meet\.jit\.si/[^\s<>'""()\[\]]+|(?:[a-z0-9-]+\.)+webex\.com/[^\s<>'""()\[\]]+|discord\.gg/[^\s<>'""()\[\]]+|discord\.com/channels/[^\s<>'""()\[\]]+)", RegexOptions.IgnoreCase)]
+    private static partial Regex MeetingLink();
+
     private sealed class RawEvent
     {
         public string Uid = "";
         public string Title = "";
         public string Location = "";
+        public string Description = "";
+        public string Url = "";
+        public bool Cancelled;
         public DateTime? Start;
         public DateTime? End;
+        public TimeSpan? Duration;
         public bool AllDay;
         public DateTime? RecurrenceId;
         public Dictionary<string, string> Rule { get; } = [];

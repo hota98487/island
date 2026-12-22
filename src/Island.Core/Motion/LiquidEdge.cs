@@ -19,6 +19,7 @@ public sealed class LiquidEdge
     private double _time;
     private double _ambient;
     private double _beat;
+    private bool _leftBeat;
 
     /// <summary>Желаемая сила фоновой волны, 0..1. Меняется плавно.</summary>
     public double AmbientTarget { get; set; }
@@ -48,12 +49,15 @@ public sealed class LiquidEdge
 
     /// <summary>
     /// Удар музыки: кромка на долю секунды выгибается вниз, а фоновая волна становится выше.
-    /// В отличие от <see cref="Kick"/> не запускает рябь, поэтому не требует частых кадров.
+    /// Каждый следующий гребень начинается у противоположного края.
     /// </summary>
     public void Beat(double strength)
     {
-        _beat = Math.Max(_beat, Math.Clamp(strength, 0, 1));
-        IsActive = true;
+        strength = Math.Clamp(strength, 0, 1.5);
+        _beat = Math.Max(_beat, strength);
+        _leftBeat = !_leftBeat;
+        Kick(_leftBeat ? 0.32 : 0.68, 126 * strength, 0.13);
+        Kick(_leftBeat ? 0.70 : 0.30, -54 * strength, 0.16);
     }
 
     /// <summary>
@@ -82,6 +86,9 @@ public sealed class LiquidEdge
         _beat *= Math.Exp(-dt * 7);
         if (_beat < 0.01)
             _beat = 0;
+
+        if (!IsActive && _ambient < 0.001 && AmbientTarget == 0)
+            return;
 
         // Явная схема устойчива только на коротком шаге, поэтому кадр дробится.
         var steps = Math.Max(1, (int)Math.Ceiling(dt / 0.004));

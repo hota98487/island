@@ -5,8 +5,31 @@ using Island.Core.Activities;
 
 namespace Island.Platform.Network;
 
-public sealed class VpnWatch : IActivitySource
+public sealed class VpnWatch : IActivitySource, IDisposable
 {
+    private const int ErrorBufferTooSmall = 603;
+    private const int MaxRasBufferBytes = 2 * 1024 * 1024;
+
+    private static readonly string[] TunnelTokens =
+    [
+        "VPN", "WireGuard", "Wintun", "OpenVPN",
+        "TAP-Windows", "TAP-NordVPN", "TAP-Proton", "TAP-Adapter", "TAPv9",
+        "Tailscale", "ZeroTier", "CloudflareWARP"
+    ];
+
+    private static long _manualTrigger;
+
+    private readonly object _gate = new();
+    private int _dirty = 1;
+    private long _seenTrigger;
+    private bool _disposed;
+
+    public VpnWatch()
+    {
+        NetworkChange.NetworkAddressChanged += OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+    }
+
     public string Id => "vpn";
 
     public ActivityModel? Current { get; private set; }
@@ -17,11 +40,21 @@ public sealed class VpnWatch : IActivitySource
 
     public event EventHandler? Changed;
 
-    public void Poll()
+    public void Poll() => Poll(force: false);
+
+    public void Poll(bool force)
     {
+        if (_disposed)
+            return;
+
+        var trigger = Volatile.Read(ref _manualTrigger);
+        var dirty = Interlocked.Exchange(ref _dirty, 0) != 0 || trigger != _seenTrigger;
+        if (!force && !dirty)
+            return;
+
+        _seenTrigger = trigger;
+
         var name = FindRas() ?? FindTunnel();
-        IsConnected = name is not null;
-        ConnectionName = name;
         var model = name is null
             ? null
             : new ActivityModel
@@ -34,40 +67,67 @@ public sealed class VpnWatch : IActivitySource
                 IsActive = true
             };
 
-        if (Current?.Subtitle == model?.Subtitle)
+        bool changed;
+        lock (_gate)
+        {
+            IsConnected = name is not null;
+            ConnectionName = name;
+            changed = Current?.Subtitle != model?.Subtitle;
+            if (changed)
+                Current = model;
+        }
+
+        if (changed)
+            Changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
             return;
 
-        Current = model;
-        Changed?.Invoke(this, EventArgs.Empty);
+        _disposed = true;
+        NetworkChange.NetworkAddressChanged -= OnNetworkChanged;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
     }
 
     public static IReadOnlyList<string> Profiles()
     {
         var list = new List<string>();
+        var stride = Marshal.SizeOf<Native.RasEntryName>();
         var size = 0;
         var count = 0;
-        Native.RasEnumEntries(null, null, IntPtr.Zero, ref size, ref count);
-        if (size <= 0)
+        var probe = Native.RasEnumEntries(null, null, IntPtr.Zero, ref size, ref count);
+        if ((probe != 0 && probe != ErrorBufferTooSmall) || size <= 0 || size > MaxRasBufferBytes)
             return list;
 
-        var buffer = Marshal.AllocHGlobal(size);
-        try
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            Marshal.WriteInt32(buffer, Marshal.SizeOf<Native.RasEntryName>());
-            if (Native.RasEnumEntries(null, null, buffer, ref size, ref count) != 0)
-                return list;
-
-            var stride = Marshal.SizeOf<Native.RasEntryName>();
-            for (var i = 0; i < count; i++)
+            var buffer = Marshal.AllocHGlobal(size);
+            try
             {
-                var entry = Marshal.PtrToStructure<Native.RasEntryName>(buffer + i * stride);
-                if (!string.IsNullOrWhiteSpace(entry.EntryName))
-                    list.Add(entry.EntryName);
+                Marshal.WriteInt32(buffer, stride);
+                var code = Native.RasEnumEntries(null, null, buffer, ref size, ref count);
+                if (code == ErrorBufferTooSmall && size > 0 && size <= MaxRasBufferBytes)
+                    continue;
+                if (code != 0)
+                    return list;
+
+                var maxCount = size / stride;
+                var total = Math.Min(count, maxCount);
+                for (var i = 0; i < total; i++)
+                {
+                    var entry = Marshal.PtrToStructure<Native.RasEntryName>(buffer + i * stride);
+                    if (!string.IsNullOrWhiteSpace(entry.EntryName))
+                        list.Add(entry.EntryName);
+                }
+
+                return list;
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
 
         return list;
@@ -75,70 +135,124 @@ public sealed class VpnWatch : IActivitySource
 
     public static void Connect(string name)
     {
-        ProcessQuiet("rasdial", $"\"{name}\"");
+        if (!IsSafeProfileName(name))
+            return;
+
+        Interlocked.Increment(ref _manualTrigger);
+        RunRasDial(name.Trim());
     }
 
     public static void Disconnect(string name)
     {
-        ProcessQuiet("rasdial", $"\"{name}\" /disconnect");
+        if (!IsSafeProfileName(name))
+            return;
+
+        Interlocked.Increment(ref _manualTrigger);
+        RunRasDial(name.Trim(), "/disconnect");
     }
+
+    private void OnNetworkChanged(object? sender, EventArgs e) => Interlocked.Exchange(ref _dirty, 1);
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e) => Interlocked.Exchange(ref _dirty, 1);
 
     private static string? FindRas()
     {
         var bytes = Marshal.SizeOf<Native.RasConnection>();
         var count = 1;
         var size = bytes;
-        var buffer = Marshal.AllocHGlobal(size);
-        try
-        {
-            Marshal.WriteInt32(buffer, bytes);
-            var code = Native.RasEnumConnections(buffer, ref size, ref count);
-            if (code == 603)
-                return null;
-            if (code != 0 || count < 1)
-                return null;
-            var connection = Marshal.PtrToStructure<Native.RasConnection>(buffer);
-            return string.IsNullOrWhiteSpace(connection.EntryName) ? "RAS" : connection.EntryName;
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
-    }
 
-    private static string? FindTunnel()
-    {
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (nic.OperationalStatus != OperationalStatus.Up)
-                continue;
-            var text = nic.Name + " " + nic.Description;
-            if (nic.NetworkInterfaceType == NetworkInterfaceType.Ppp
-                || text.Contains("VPN", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("WireGuard", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("Wintun", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("TAP", StringComparison.OrdinalIgnoreCase)
-                || text.Contains("OpenVPN", StringComparison.OrdinalIgnoreCase))
-                return nic.Name;
+            if (size < bytes || size > MaxRasBufferBytes)
+                return null;
+
+            var buffer = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.WriteInt32(buffer, bytes);
+                var code = Native.RasEnumConnections(buffer, ref size, ref count);
+                if (code == ErrorBufferTooSmall)
+                    continue;
+                if (code != 0 || count < 1)
+                    return null;
+
+                var connection = Marshal.PtrToStructure<Native.RasConnection>(buffer);
+                return string.IsNullOrWhiteSpace(connection.EntryName) ? "RAS" : connection.EntryName;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
 
         return null;
     }
 
-    private static void ProcessQuiet(string file, string arguments)
+    private static string? FindTunnel()
     {
         try
         {
-            Process.Start(new ProcessStartInfo(file, arguments)
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                    continue;
+
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Ppp)
+                    return nic.Name;
+
+                var text = nic.Name + " " + nic.Description;
+                foreach (var token in TunnelTokens)
+                {
+                    if (text.Contains(token, StringComparison.OrdinalIgnoreCase))
+                        return nic.Name;
+                }
+            }
+        }
+        catch (NetworkInformationException ex)
+        {
+            Debug.WriteLine(ex);
+        }
+
+        return null;
+    }
+
+    private static bool IsSafeProfileName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            return false;
+
+        var trimmed = name.Trim();
+        if (trimmed[0] is '/' or '-')
+            return false;
+
+        foreach (var ch in trimmed)
+        {
+            if (ch < 32)
+                return false;
+        }
+
+        return true;
+    }
+
+    private static void RunRasDial(params string[] arguments)
+    {
+        try
+        {
+            var rasdial = Path.Combine(Environment.SystemDirectory, "rasdial.exe");
+            var start = new ProcessStartInfo(rasdial)
             {
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 WindowStyle = ProcessWindowStyle.Hidden
-            });
+            };
+            foreach (var argument in arguments)
+                start.ArgumentList.Add(argument);
+
+            using var process = Process.Start(start);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
         }
     }
 

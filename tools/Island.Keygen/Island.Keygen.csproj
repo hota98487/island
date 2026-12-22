@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Island.Keygen</RootNamespace>
-    <Description>Выпуск лицензионных ключей Island. Закрытый ключ хранится только у разработчика.</Description>
+    <Description>Подпись пакетов обновлений Island. Закрытый ключ хранится только у разработчика.</Description>
   </PropertyGroup>
 
   <ItemGroup>

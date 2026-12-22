@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 
 namespace Island.Platform.Phone;
 
@@ -11,6 +12,7 @@ public sealed record PhoneDevice(string Id, string Name);
 /// </summary>
 public static class KdeConnect
 {
+    private static readonly object CacheLock = new();
     private static string? _cli;
     private static bool _searched;
 
@@ -19,33 +21,47 @@ public static class KdeConnect
     {
         get
         {
-            if (_searched)
-                return _cli;
-
-            _searched = true;
-            var candidates = new List<string>
+            lock (CacheLock)
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "KDE Connect", "bin", "kdeconnect-cli.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "kdeconnect-cli.exe"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KDE Connect", "bin", "kdeconnect-cli.exe")
-            };
-            foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                candidates.Add(Path.Combine(folder.Trim(), "kdeconnect-cli.exe"));
+                if (_searched)
+                    return _cli;
 
-            _cli = candidates.FirstOrDefault(File.Exists);
-            return _cli;
+                _searched = true;
+                var candidates = new List<string>
+                {
+                    // Предпочитаем защищённые системные каталоги установки вместо перезаписываемого PATH.
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "KDE Connect", "bin", "kdeconnect-cli.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "KDE Connect", "bin", "kdeconnect-cli.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "kdeconnect-cli.exe"),
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KDE Connect", "bin", "kdeconnect-cli.exe")
+                };
+
+                foreach (var folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var trimmed = folder.Trim().Trim('"');
+                    if (Path.IsPathRooted(trimmed))
+                        candidates.Add(Path.Combine(trimmed, "kdeconnect-cli.exe"));
+                }
+
+                _cli = candidates.FirstOrDefault(File.Exists);
+                return _cli;
+            }
         }
     }
 
     public static bool IsInstalled => Cli is not null;
 
     /// <summary>Забывает найденный путь: пользователь мог только что установить KDE Connect.</summary>
-    public static void Rescan() => _searched = false;
+    public static void Rescan()
+    {
+        lock (CacheLock)
+            _searched = false;
+    }
 
     /// <summary>Сопряжённые телефоны, которые сейчас в сети.</summary>
     public static async Task<IReadOnlyList<PhoneDevice>> DevicesAsync()
     {
-        var (ok, output) = await RunAsync("--list-available", "--id-name-only");
+        var (ok, output) = await RunAsync("--list-available", "--id-name-only", "--").ConfigureAwait(false);
         var list = new List<PhoneDevice>();
         if (!ok)
             return list;
@@ -60,21 +76,43 @@ public static class KdeConnect
         return list;
     }
 
-    public static async Task<bool> RingAsync(string device) => (await RunAsync("--device", device, "--ring")).Ok;
+    public static async Task<bool> RingAsync(string device) =>
+        IsSafeDeviceId(device) && (await RunAsync($"--device={device}", "--ring", "--").ConfigureAwait(false)).Ok;
 
-    public static async Task<bool> SendFileAsync(string device, string path) => (await RunAsync("--device", device, "--share", path)).Ok;
+    public static async Task<bool> SendFileAsync(string device, string path) =>
+        IsSafeDeviceId(device) && !string.IsNullOrWhiteSpace(path)
+        && (await RunAsync($"--device={device}", $"--share={path}", "--").ConfigureAwait(false)).Ok;
 
-    public static async Task<bool> SendTextAsync(string device, string text) => (await RunAsync("--device", device, "--share-text", text)).Ok;
+    public static async Task<bool> SendTextAsync(string device, string text) =>
+        IsSafeDeviceId(device)
+        && (await RunAsync($"--device={device}", $"--share-text={text ?? ""}", "--").ConfigureAwait(false)).Ok;
 
-    public static async Task<bool> SendClipboardAsync(string device) => (await RunAsync("--device", device, "--send-clipboard")).Ok;
+    public static async Task<bool> SendClipboardAsync(string device) =>
+        IsSafeDeviceId(device) && (await RunAsync($"--device={device}", "--send-clipboard", "--").ConfigureAwait(false)).Ok;
 
-    public static async Task<bool> PingAsync(string device, string message) => (await RunAsync("--device", device, "--ping-msg", message)).Ok;
+    public static async Task<bool> PingAsync(string device, string message) =>
+        IsSafeDeviceId(device)
+        && (await RunAsync($"--device={device}", $"--ping-msg={message ?? ""}", "--").ConfigureAwait(false)).Ok;
+
+    private static bool IsSafeDeviceId(string? device)
+    {
+        if (string.IsNullOrWhiteSpace(device))
+            return false;
+        foreach (var ch in device)
+        {
+            if (ch < 32)
+                return false;
+        }
+
+        return true;
+    }
 
     private static async Task<(bool Ok, string Output)> RunAsync(params string[] arguments)
     {
         if (Cli is not { } cli)
             return (false, "");
 
+        Process? process = null;
         try
         {
             var info = new ProcessStartInfo(cli)
@@ -83,24 +121,54 @@ public static class KdeConnect
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                StandardOutputEncoding = System.Text.Encoding.UTF8
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
             };
             foreach (var argument in arguments)
                 info.ArgumentList.Add(argument);
 
-            using var process = Process.Start(info);
+            process = Process.Start(info);
             if (process is null)
                 return (false, "");
 
             using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var output = await process.StandardOutput.ReadToEndAsync(cancel.Token);
-            await process.WaitForExitAsync(cancel.Token);
-            return (process.ExitCode == 0, output);
+            // Читаем stdout и stderr одновременно, чтобы избежать взаимоблокировки при заполнении буфера stderr.
+            var outputTask = process.StandardOutput.ReadToEndAsync(cancel.Token);
+            var errorTask = process.StandardError.ReadToEndAsync(cancel.Token);
+            await Task.WhenAll(outputTask, errorTask).ConfigureAwait(false);
+            await process.WaitForExitAsync(cancel.Token).ConfigureAwait(false);
+            return (process.ExitCode == 0, outputTask.Result);
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException or IOException)
+        catch (OperationCanceledException ex)
         {
+            KillQuiet(process);
             Debug.WriteLine(ex);
             return (false, "");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            KillQuiet(process);
+            Debug.WriteLine(ex);
+            return (false, "");
+        }
+        finally
+        {
+            process?.Dispose();
+        }
+    }
+
+    private static void KillQuiet(Process? process)
+    {
+        if (process is null)
+            return;
+
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch
+        {
         }
     }
 }

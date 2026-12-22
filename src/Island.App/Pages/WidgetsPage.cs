@@ -3,8 +3,10 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Island.App.Controls;
 using Island.App.Overlay;
+using Island.Core.Motion;
 using Island.Core.Settings;
 using Island.Platform.Status;
 using Island.Platform.Weather;
@@ -35,9 +37,11 @@ internal sealed class WidgetsPage : PageBase
     private readonly Button _add;
     private readonly Grid _entry = Ui.Columns("*", "auto", "auto");
     private readonly TextBox _param = Ui.Box();
-    private readonly List<(WidgetSettings Config, TextBlock Value, TextBlock Detail)> _live = [];
+    private readonly List<LiveCard> _live = [];
     private string? _pendingType;
     private int _ticks;
+
+    private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
 
     public WidgetsPage(PanelView panel) : base(panel, "widgets", 300)
     {
@@ -47,7 +51,10 @@ internal sealed class WidgetsPage : PageBase
 
         _add = Ui.ChipButton(Icons.Add, "Добавить", () => { });
         _add.Click += (_, _) => ShowAddMenu();
-        Root.Children.Add(Header("Виджеты", _add).At(0, 0));
+        _add.HorizontalAlignment = HorizontalAlignment.Right;
+        var addBar = new Grid { Margin = new Thickness(2, 0, 0, 8) };
+        addBar.Children.Add(_add);
+        Root.Children.Add(addBar.At(0, 0));
 
         IslandInput.Attach(_param, panel.Window);
         _param.KeyDown += (_, args) =>
@@ -66,6 +73,7 @@ internal sealed class WidgetsPage : PageBase
         _entry.Margin = new Thickness(0, 0, 0, 8);
         _entry.Visibility = Visibility.Collapsed;
         Root.Children.Add(_entry.At(1, 0));
+        _entry.SizeChanged += (_, _) => FitHeight();
 
         Root.Children.Add(Ui.Scroll(_cards).At(2, 0));
 
@@ -122,6 +130,7 @@ internal sealed class WidgetsPage : PageBase
         _param.Text = "";
         _param.Tag = kind.Prompt;
         _entry.Visibility = Visibility.Visible;
+        FitHeight();
         Panel.Window.BeginTextInput(_param);
     }
 
@@ -136,8 +145,12 @@ internal sealed class WidgetsPage : PageBase
 
     private void CancelAdd()
     {
+        if (_pendingType is null && _entry.Visibility != Visibility.Visible)
+            return;
+
         _pendingType = null;
         _entry.Visibility = Visibility.Collapsed;
+        FitHeight();
     }
 
     private void Add(string type, string param)
@@ -171,13 +184,14 @@ internal sealed class WidgetsPage : PageBase
             if (kind.Type is null)
                 continue;
 
-            var title = Ui.Label(TitleOf(config, kind.Title), 11.5, Ui.Faint);
+            var title = Ui.Label(TitleOf(config, kind.Title), 11.5, Ui.Muted);
             var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(Ui.Icon(kind.Glyph, 11, Ui.Faint).Margin(0, 0, 6, 0));
+            head.Children.Add(Ui.Icon(kind.Glyph, 11.5, Ui.Accent).Margin(0, 0, 6, 0));
             head.Children.Add(title);
 
-            var value = Ui.Label("…", config.Type == "note" ? 13 : 22, weight: FontWeights.SemiBold);
+            var value = Ui.Label("…", config.Type == "note" ? 13 : 23, weight: FontWeights.SemiBold);
             value.FontFamily = Ui.DisplayFont;
+            value.Tabular();
             value.Margin = new Thickness(0, 5, 0, 1);
             if (config.Type == "note")
             {
@@ -203,18 +217,38 @@ internal sealed class WidgetsPage : PageBase
             card.Children.Add(remove);
             card.MouseEnter += (_, _) => remove.Opacity = 1;
             card.MouseLeave += (_, _) => remove.Opacity = 0;
+            var cascadeShift = new TranslateTransform(0, 12);
+            card.RenderTransform = cascadeShift;
+            card.Opacity = 0;
+            var delay = TimeSpan.FromMilliseconds(_cards.Children.Count * 28);
+            card.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, TimeSpan.FromMilliseconds(260)) { BeginTime = delay, EasingFunction = Ui.EaseOut });
+            cascadeShift.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, TimeSpan.FromMilliseconds(300)) { BeginTime = delay, EasingFunction = Ui.EaseOut });
             _cards.Children.Add(card);
-            _live.Add((config, value, detail));
+            _live.Add(new LiveCard(config, value, detail));
         }
 
         if (_live.Count == 0)
         {
-            var hint = Empty("Виджетов пока нет. Нажмите «Добавить» и соберите свой набор: система, погода, курс монеты, часы другого города.");
-            hint.Width = 560;
-            _cards.Children.Add(hint);
+            _cards.Children.Add(EmptyState(
+                Icons.Widgets,
+                "Пока нет ни одного виджета",
+                "Нажмите «Добавить» и соберите свой набор: система, погода, курс монеты или часы другого города",
+                boxHeight: 140));
         }
 
         Update(force: true);
+        FitHeight();
+    }
+
+    /// <summary>Высота под реальное число рядов карточек: четыре карточки в ряд на стандартной ширине панели.</summary>
+    private void FitHeight()
+    {
+        const double perRow = 194; // карточка 186 + правый отступ 8
+        var width = IslandMotion.PanelWidth - PanelView.SidePadding * 2 + 8;
+        var columns = Math.Max(1, (int)(width / perRow));
+        var rows = _live.Count == 0 ? 1 : (_live.Count + columns - 1) / columns;
+        var contentHeight = _live.Count == 0 ? 140 : rows * 104 - 8 + 4;
+        SetHeight(FitListHeight(2, contentHeight, 152, 440));
     }
 
     private static string TitleOf(WidgetSettings config, string fallback)
@@ -233,15 +267,19 @@ internal sealed class WidgetsPage : PageBase
     {
         _ticks++;
         var network = force || _ticks % 20 == 0;
-        foreach (var (config, value, detail) in _live)
+        var today = DateTime.Now.Date;
+        foreach (var card in _live)
         {
+            var config = card.Config;
+            var value = card.Value;
+            var detail = card.Detail;
             switch (config.Type)
             {
                 case "system":
                     var stats = Services.Stats;
-                    value.Text = $"ЦП {stats.Cpu}%";
-                    detail.Text = $"ОЗУ {stats.RamUsedGb:0.0} из {stats.RamTotalGb:0} ГБ" + (stats.Gpu is { } gpu ? $" · ГП {gpu}%" : "");
-                    value.Foreground = stats.Cpu >= 90 ? Ui.Orange : Ui.Text;
+                    SetText(value, $"ЦП {stats.Cpu}%");
+                    SetText(detail, $"ОЗУ {stats.RamUsedGb:0.0} из {stats.RamTotalGb:0} ГБ" + (stats.Gpu is { } gpu ? $" · ГП {gpu}%" : ""));
+                    SetBrush(value, stats.Cpu >= 90 ? Ui.Orange : Ui.Text);
                     break;
 
                 case "temp":
@@ -250,24 +288,26 @@ internal sealed class WidgetsPage : PageBase
                     var heat = Services.Stats;
                     if (!heat.Detailed)
                     {
-                        (value.Text, detail.Text) = ("…", "");
+                        SetText(value, "…");
+                        SetText(detail, "");
                     }
                     else if (heat.GpuTemperature is { } gpuHeat)
                     {
-                        value.Text = gpuHeat + "°";
-                        detail.Text = heat.ZoneTemperature is { } boardHeat ? $"Видеокарта · система {boardHeat}°" : "Видеокарта";
-                        value.Foreground = gpuHeat >= 85 ? Ui.Orange : Ui.Text;
+                        SetText(value, gpuHeat + "°");
+                        SetText(detail, heat.ZoneTemperature is { } boardHeat ? $"Видеокарта · система {boardHeat}°" : "Видеокарта");
+                        SetBrush(value, gpuHeat >= 85 ? Ui.Orange : Ui.Text);
                     }
                     else if (heat.ZoneTemperature is { } systemHeat)
                     {
-                        value.Text = systemHeat + "°";
-                        detail.Text = "Система";
-                        value.Foreground = systemHeat >= 90 ? Ui.Orange : Ui.Text;
+                        SetText(value, systemHeat + "°");
+                        SetText(detail, "Система");
+                        SetBrush(value, systemHeat >= 90 ? Ui.Orange : Ui.Text);
                     }
                     else
                     {
-                        (value.Text, detail.Text) = ("—", "Датчики недоступны");
-                        value.Foreground = Ui.Text;
+                        SetText(value, "—");
+                        SetText(detail, "Датчики недоступны");
+                        SetBrush(value, Ui.Text);
                     }
 
                     break;
@@ -275,13 +315,13 @@ internal sealed class WidgetsPage : PageBase
                 case "weather":
                     if (Services.Weather is { } report)
                     {
-                        value.Text = WeatherReport.Sign(report.Temperature) + "°";
-                        detail.Text = $"{report.Place} · {WeatherReport.Describe(report.Code)}";
+                        SetText(value, WeatherReport.Sign(report.Temperature) + "°");
+                        SetText(detail, $"{report.Place} · {WeatherReport.Describe(report.Code)}");
                     }
                     else
                     {
-                        value.Text = "—";
-                        detail.Text = "Город не задан";
+                        SetText(value, "—");
+                        SetText(detail, "Город не задан");
                     }
 
                     break;
@@ -289,33 +329,40 @@ internal sealed class WidgetsPage : PageBase
                 case "event":
                     if (Services.Calendar.Next(DateTime.Now) is { } next)
                     {
-                        value.Text = next.Start.Date == DateTime.Today ? next.Start.ToString("HH:mm") : next.Start.ToString("d MMM", CultureInfo.GetCultureInfo("ru-RU"));
-                        detail.Text = next.Title;
+                        SetText(value, next.Start.Date == today ? next.Start.ToString("HH:mm") : next.Start.ToString("d MMM", Russian));
+                        SetText(detail, next.Title);
                     }
                     else
                     {
-                        value.Text = "—";
-                        detail.Text = "Событий нет";
+                        SetText(value, "—");
+                        SetText(detail, "Событий нет");
                     }
 
                     break;
 
                 case "battery":
-                    var power = SystemStatusReader.Capture();
-                    value.Text = power.HasBattery ? power.BatteryPercent + "%" : "—";
-                    detail.Text = !power.HasBattery ? "Батареи нет" : power.IsCharging ? "Заряжается" : "От батареи";
-                    value.Foreground = power is { HasBattery: true, IsCharging: false, BatteryPercent: <= 20 } ? Ui.Danger : Ui.Text;
+                    // Только батарея: полный снимок статуса перебирал бы ещё и окна ради раскладки.
+                    var power = SystemStatusReader.Battery();
+                    SetText(value, power.HasBattery ? power.Percent + "%" : "—");
+                    SetText(detail, !power.HasBattery ? "Батареи нет" : power.Charging ? "Заряжается" : "От батареи");
+                    SetBrush(value, power is { HasBattery: true, Charging: false, Percent: <= 20 } ? Ui.Danger : Ui.Text);
                     break;
 
                 case "clock":
-                    var zone = config.Param.Length > 0 && TimeZoneInfo.TryFindSystemTimeZoneById(config.Param, out var found) ? found : null;
+                    if (!card.ZoneResolved)
+                    {
+                        card.ZoneResolved = true;
+                        card.Zone = config.Param.Length > 0 && TimeZoneInfo.TryFindSystemTimeZoneById(config.Param, out var found) ? found : null;
+                    }
+
+                    var zone = card.Zone;
                     var time = zone is null ? DateTime.Now : TimeZoneInfo.ConvertTime(DateTime.UtcNow, zone);
-                    value.Text = time.ToString("HH:mm");
-                    detail.Text = config.Param.Length > 0 && zone is null ? "Пояс не найден" : time.ToString("d MMMM", CultureInfo.GetCultureInfo("ru-RU"));
+                    SetText(value, time.ToString("HH:mm"));
+                    SetText(detail, config.Param.Length > 0 && zone is null ? "Пояс не найден" : time.ToString("d MMMM", Russian));
                     break;
 
                 case "note":
-                    value.Text = config.Param;
+                    SetText(value, config.Param);
                     break;
 
                 case "crypto" when network:
@@ -327,10 +374,43 @@ internal sealed class WidgetsPage : PageBase
                     if (parts.Length >= 3)
                         _ = LoadAsync(value, detail, Services.Widgets.JsonAsync(parts[1], parts[2]), "Нет данных");
                     else
-                        (value.Text, detail.Text) = ("—", "Нужно: название | адрес | путь");
+                    {
+                        SetText(value, "—");
+                        SetText(detail, "Нужно: название | адрес | путь");
+                    }
+
                     break;
             }
         }
+    }
+
+    // Присваивание текста заставляет WPF заново измерить и перерисовать элемент, поэтому
+    // в ежесекундном обновлении меняем только то, что действительно изменилось.
+    private static void SetText(TextBlock block, string text)
+    {
+        if (block.Text != text)
+            block.Text = text;
+    }
+
+    private static void SetBrush(TextBlock block, Brush brush)
+    {
+        if (!ReferenceEquals(block.Foreground, brush))
+            block.Foreground = brush;
+    }
+
+    /// <summary>Живой блок страницы: элементы и то, что уже вычислено для него.</summary>
+    private sealed class LiveCard(WidgetSettings config, TextBlock value, TextBlock detail)
+    {
+        public WidgetSettings Config { get; } = config;
+
+        public TextBlock Value { get; } = value;
+
+        public TextBlock Detail { get; } = detail;
+
+        /// <summary>Часовой пояс ищется по реестру Windows один раз, а не каждую секунду.</summary>
+        public TimeZoneInfo? Zone { get; set; }
+
+        public bool ZoneResolved { get; set; }
     }
 
     private static async Task LoadAsync(TextBlock value, TextBlock detail, Task<Platform.Widgets.WidgetValue?> load, string missing)

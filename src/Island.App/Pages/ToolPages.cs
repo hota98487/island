@@ -12,7 +12,7 @@ using Island.App.Controls;
 using Island.App.Host;
 using Island.App.Overlay;
 using Island.Core.Commands;
-using Island.Core.Licensing;
+using Island.Core.Focus;
 using Island.Platform.Capture;
 using Island.Platform.Network;
 using Island.Platform.Personalization;
@@ -203,9 +203,15 @@ internal sealed class NotesPage : PageBase
 
     private void DeleteNote()
     {
-        _save.Stop();
-        if (_id is { } id)
-            Services.Notes.Delete(id);
+        Save();
+        if (_id is not { } id || Services.Notes.Delete(id) is not { } deleted)
+            return;
+
+        Services.Notify(new ToastInfo("Заметка удалена · Вернуть", Icons.Undo, "info", 10, () =>
+        {
+            Services.Notes.Save(null, deleted.Title, deleted.Body);
+            Reload();
+        }));
         _loading = true;
         _id = null;
         _title.Text = "";
@@ -221,8 +227,14 @@ internal sealed class TimersPage : PageBase
     private readonly TextBox _input = Ui.Box("таймер 10 мин чай  ·  напомни в 18:30 позвонить  ·  напомни завтра в 9 зарядка");
     private readonly StackPanel _list = new();
     private readonly TextBlock _hint = Ui.Label("", 12, Ui.Faint);
+    private readonly TextBlock _watch = Ui.Label("0:00", 19, weight: FontWeights.SemiBold);
+    private readonly TextBlock _watchNote = Ui.Label("", 11.5, Ui.Faint);
 
-    public TimersPage(PanelView panel) : base(panel, "timers", 300)
+    // Строки списка с отсчётами: пересобираются только когда состав напоминаний изменился.
+    private readonly List<(long Id, TextBlock Left)> _rows = [];
+    private DateTime _rowsDay = DateTime.MinValue;
+
+    public TimersPage(PanelView panel) : base(panel, "timers", 340)
     {
         Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -258,6 +270,32 @@ internal sealed class TimersPage : PageBase
         var entry = new StackPanel();
         entry.Children.Add(_input);
         entry.Children.Add(_hint.Margin(4, 0, 0, 6));
+
+        // Секундомер: кнопки постоянные, раз в секунду меняются только подписи.
+        _watch.FontFamily = Ui.DisplayFont;
+        _watch.MinWidth = 64;
+        var watch = Ui.Columns("auto", "auto", "*", "auto", "auto", "auto");
+        watch.Margin = new Thickness(0, 0, 0, 8);
+        watch.Children.Add(Ui.Icon(Icons.Clock, 15, Ui.Accent).Margin(2, 0, 10, 0).At(0, 0));
+        watch.Children.Add(_watch.At(0, 1));
+        _watchNote.VerticalAlignment = VerticalAlignment.Center;
+        watch.Children.Add(_watchNote.Margin(8, 0, 8, 0).At(0, 2));
+        watch.Children.Add(Ui.ChipButton(Icons.Play, "Старт · пауза", () =>
+        {
+            Services.Stopwatch.Toggle(DateTime.Now);
+            ShowStopwatch();
+        }).Margin(0, 0, 6, 0).At(0, 3));
+        watch.Children.Add(Ui.ChipButton(Icons.Add, "Круг", () =>
+        {
+            Services.Stopwatch.Lap(DateTime.Now);
+            ShowStopwatch();
+        }).Margin(0, 0, 6, 0).At(0, 4));
+        watch.Children.Add(Ui.ChipButton(Icons.Undo, "Сброс", () =>
+        {
+            Services.Stopwatch.Reset();
+            ShowStopwatch();
+        }).At(0, 5));
+        entry.Children.Add(watch);
         Root.Children.Add(entry.At(2, 0));
         Root.Children.Add(Ui.Scroll(_list).At(3, 0));
 
@@ -296,11 +334,49 @@ internal sealed class TimersPage : PageBase
         Reload();
     }
 
+    private void ShowStopwatch()
+    {
+        var watch = Services.Stopwatch;
+        var now = DateTime.Now;
+        var total = watch.Elapsed(now);
+        _watch.Text = LapTimer.Format(total);
+        _watch.Foreground = watch.IsRunning ? Ui.Text : Ui.Muted;
+        if (watch.Laps.Count > 0)
+        {
+            var last = watch.Laps[^1] - (watch.Laps.Count > 1 ? watch.Laps[^2] : TimeSpan.Zero);
+            _watchNote.Text = $"круг {watch.Laps.Count}: {LapTimer.Format(last)} · идёт {LapTimer.Format(total - watch.Laps[^1])}";
+        }
+        else
+        {
+            _watchNote.Text = watch.IsRunning ? "секундомер идёт — отсчёт виден в пилюле" : watch.IsActive ? "пауза" : "секундомер";
+        }
+    }
+
     private void Reload()
     {
-        _list.Children.Clear();
+        ShowStopwatch();
+
         var now = DateTime.Now;
-        foreach (var entry in Services.Reminders.Upcoming())
+        var upcoming = Services.Reminders.Upcoming();
+
+        // Состав напоминаний меняется редко, а отсчёт — каждую секунду. Поэтому строки, кнопки
+        // и их обработчики пересоздаются только когда список изменился, иначе меняются подписи.
+        if (upcoming.Count == _rows.Count && _rowsDay == now.Date && SameIds(upcoming))
+        {
+            for (var i = 0; i < upcoming.Count; i++)
+            {
+                var left = ReminderStore.Format(upcoming[i].Due - now);
+                if (_rows[i].Left.Text != left)
+                    _rows[i].Left.Text = left;
+            }
+
+            return;
+        }
+
+        _rows.Clear();
+        _rowsDay = now.Date;
+        _list.Children.Clear();
+        foreach (var entry in upcoming)
         {
             var row = Ui.Columns("auto", "*", "auto", "auto");
             row.Children.Add(Ui.Icon(Icons.Bell, 14, Ui.Orange).Margin(2, 0, 10, 0).At(0, 0));
@@ -317,10 +393,22 @@ internal sealed class TimersPage : PageBase
                 Reload();
             }, "Отменить", 28, 10).At(0, 3));
             _list.Children.Add(new Border { Child = row, Padding = new Thickness(8, 6, 4, 6) });
+            _rows.Add((entry.Id, left));
         }
 
         if (_list.Children.Count == 0)
             _list.Children.Add(Empty("Ничего не запланировано."));
+    }
+
+    private bool SameIds(IReadOnlyList<ReminderEntry> upcoming)
+    {
+        for (var i = 0; i < upcoming.Count; i++)
+        {
+            if (upcoming[i].Id != _rows[i].Id)
+                return false;
+        }
+
+        return true;
     }
 }
 
@@ -772,11 +860,17 @@ internal sealed class HeroesPage : PageBase
 
     public override void Tick(double level, bool playing, double dt)
     {
+        // Источник представления у страницы и её ячеек один и тот же: спрашиваем один раз,
+        // а не восемь. Смещение курсора до ячейки считаем одним переводом точки.
+        if (PresentationSource.FromVisual(Root) is null)
+            return;
+
         var cursor = Mouse.GetPosition(Root);
+        var rootOrigin = Root.TranslatePoint(new Point(0, 0), Root);
         foreach (var (view, _, _) in _cells)
         {
-            if (PresentationSource.FromVisual(view) is not null)
-                view.Tick(Root.TranslatePoint(cursor, view), playing ? level : 0, dt);
+            if (view.TranslatePoint(new Point(0, 0), Root) is { } offset)
+                view.Tick(new Point(cursor.X - rootOrigin.X - offset.X, cursor.Y - rootOrigin.Y - offset.Y), playing ? level : 0, dt);
         }
     }
 
@@ -784,12 +878,6 @@ internal sealed class HeroesPage : PageBase
 
     private void Pick(string id)
     {
-        if (id is not ("eyes" or "none") && !Services.License.Allows(ProFeature.ExtraCharacters))
-        {
-            Services.Notify("Дополнительные персонажи — в Pro", Icons.Lock, "warn");
-            return;
-        }
-
         Services.Settings.Current.CharacterId = id;
         Services.Settings.Save();
         Mark();

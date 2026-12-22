@@ -26,6 +26,9 @@ public sealed class IslandSettings
     /// <summary>hover — раскрывать при наведении, click — только по клику.</summary>
     public string OpenMode { get; set; } = "hover";
 
+    /// <summary>Задержка перед раскрытием при наведении курсора, миллисекунды (60..600).</summary>
+    public int HoverOpenDelayMs { get; set; } = 150;
+
     /// <summary>Раскрывать, когда курсор упёрся в верхний край экрана над пилюлей.</summary>
     public bool EdgeSummon { get; set; } = true;
 
@@ -78,6 +81,9 @@ public sealed class IslandSettings
     /// <summary>Сдвиг текста относительно звука, мс. Плюс — строки загораются позже.</summary>
     public int LyricsOffsetMs { get; set; }
 
+    /// <summary>Опрашивать классические плееры (AIMP/Winamp) при отсутствии SMTC. Выключено по умолчанию.</summary>
+    public bool ClassicPlayersEnabled { get; set; }
+
     // ── Погода ───────────────────────────────────────────────────────────────
 
     /// <summary>Город для прогноза. Пусто — погода не запрашивается.</summary>
@@ -119,6 +125,15 @@ public sealed class IslandSettings
 
     public int ClipboardLimit { get; set; } = 300;
 
+    /// <summary>Шифровать текстовые записи буфера обмена через Windows DPAPI.</summary>
+    public bool ClipboardEncrypt { get; set; } = true;
+
+    /// <summary>Через сколько дней автоматически удалять незакреплённые записи буфера (0 — не удалять).</summary>
+    public int ClipboardTtlDays { get; set; } = 30;
+
+    /// <summary>Временная пауза записи истории буфера обмена.</summary>
+    public bool ClipboardPaused { get; set; }
+
     /// <summary>После копирования текста предлагать действия ИИ: перевести, исправить, сократить.</summary>
     public bool ClipboardAiHint { get; set; } = true;
 
@@ -139,11 +154,22 @@ public sealed class IslandSettings
     /// <summary>Пилюля пульсирует в такт музыке.</summary>
     public bool BeatPulse { get; set; } = true;
 
+    public double BeatStrength { get; set; } = 1;
+
     /// <summary>Стекло: полупрозрачный остров с размытием того, что под ним.</summary>
     public bool GlassMode { get; set; }
 
     /// <summary>«Не беспокоить»: остров молчит о фоновом и показывает только важное.</summary>
     public bool FocusMode { get; set; }
+
+    /// <summary>Активный профиль фокуса: default, work, meeting, gaming или presentation.</summary>
+    public string ActiveProfile { get; set; } = Focus.FocusProfiles.DefaultId;
+
+    /// <summary>Автоматически включать профиль «Созвон», когда активируется микрофон или камера.</summary>
+    public bool AutoMeetingProfile { get; set; }
+
+    /// <summary>Язык интерфейса: ru, en или auto (по системе).</summary>
+    public string Language { get; set; } = "ru";
 
     /// <summary>Загрузка процессора и памяти в свёрнутой пилюле.</summary>
     public bool PillShowStats { get; set; }
@@ -165,8 +191,8 @@ public sealed class IslandSettings
     /// <summary>Показывать загрузки Steam.</summary>
     public bool WatchSteam { get; set; } = true;
 
-    /// <summary>Веб-интерфейс qBittorrent. Пусто — торренты не отслеживаются.</summary>
-    public string TorrentAddress { get; set; } = "http://localhost:8080";
+    /// <summary>Веб-интерфейс qBittorrent. Пусто — торренты не отслеживаются (выключено по умолчанию).</summary>
+    public string TorrentAddress { get; set; } = "";
 
     /// <summary>Блоки страницы «Виджеты» в порядке показа.</summary>
     public List<WidgetSettings> Widgets { get; set; } = WidgetSettings.Defaults();
@@ -226,6 +252,29 @@ public sealed class IslandSettings
     /// <summary>Сообщать, какая программа включила микрофон или камеру.</summary>
     public bool MicAppNames { get; set; } = true;
 
+    // ── Батарея и «Не спать» ─────────────────────────────────────────────────
+
+    /// <summary>Сообщать о батарее: мало заряда, подключена зарядка, зарядилась.</summary>
+    public bool BatteryAlerts { get; set; } = true;
+
+    /// <summary>При каком заряде предупреждать, что его мало, проценты.</summary>
+    public int BatteryLowLevel { get; set; } = 20;
+
+    /// <summary>При каком заряде сообщать «заряжено», проценты. 80 — чтобы беречь батарею.</summary>
+    public int BatteryChargedLevel { get; set; } = 100;
+
+    /// <summary>В режиме «Не спать» не гаснет и экран. Выключено — не засыпает только компьютер.</summary>
+    public bool AwakeKeepDisplay { get; set; } = true;
+
+    /// <summary>Напоминать дать глазам отдохнуть после долгой работы без перерыва.</summary>
+    public bool EyeBreaks { get; set; }
+
+    /// <summary>Через сколько минут работы без перерыва напоминать.</summary>
+    public int EyeBreakMinutes { get; set; } = 20;
+
+    /// <summary>В какую валюту пересчитывать сумму без указанной цели («100 usd»). Код ISO.</summary>
+    public string HomeCurrency { get; set; } = "RUB";
+
     // ── Горячие клавиши ──────────────────────────────────────────────────────
 
     /// <summary>Действие → сочетание вида «Ctrl+Alt+Up». Пустое значение — без сочетания.</summary>
@@ -244,38 +293,37 @@ public sealed class IslandSettings
         ["voice"] = "Ctrl+Alt+M"
     };
 
-    // ── Обновления и лицензия ────────────────────────────────────────────────
+    // ── Обновления ───────────────────────────────────────────────────────────
 
     public bool AutoUpdate { get; set; } = true;
 
     /// <summary>
-    /// Адрес манифеста {"version":"1.2.0","url":"…","sha256":"…"} либо репозиторий GitHub «владелец/имя».
+    /// Адрес манифеста {"version":"1.2.0","url":"…","sha256":"…","signature":"…"} либо репозиторий GitHub «владелец/имя».
+    /// Подпись обязательна в обоих случаях.
     /// </summary>
     public string UpdateFeed { get; set; } = "";
 
-    public string LicenseKey { get; set; } = "";
-
     public static readonly string[] DefaultTools = ["region", "screen", "ocr", "qr", "picker", "plain", "record", "command"];
 
-    public static readonly string[] DefaultStrip = ["clipboard", "shelf", "notes", "timers", "calendar", "weather", "control", "widgets", "settings"];
+    public static readonly string[] DefaultStrip = ["notes", "timers", "calendar", "control", "widgets"];
 
     public void Clamp()
     {
         if (double.IsNaN(Opacity) || double.IsInfinity(Opacity))
             Opacity = 1;
 
+        BeatStrength = double.IsFinite(BeatStrength) ? Math.Clamp(BeatStrength, 0.25, 1.5) : 1;
         Opacity = Math.Clamp(Opacity, 0.45, 1);
         TopOffset = Math.Clamp(TopOffset, 0, 40);
+        HoverOpenDelayMs = Math.Clamp(HoverOpenDelayMs, 60, 600);
         RecordFps = Math.Clamp(RecordFps, 10, 60);
         ClipboardLimit = Math.Clamp(ClipboardLimit, 20, 2000);
+        ClipboardTtlDays = Math.Clamp(ClipboardTtlDays, 0, 365);
         LyricsOffsetMs = Math.Clamp(LyricsOffsetMs, -5000, 5000);
 
-        if (string.IsNullOrWhiteSpace(PillColor))
-            PillColor = "#000000";
-        if (string.IsNullOrWhiteSpace(PanelColor))
-            PanelColor = "#1C1C1E";
-        if (string.IsNullOrWhiteSpace(AccentColor))
-            AccentColor = "#0A84FF";
+        PillColor = ValidHex(PillColor, "#000000");
+        PanelColor = ValidHex(PanelColor, "#1C1C1E");
+        AccentColor = ValidHex(AccentColor, "#0A84FF");
         if (OpenMode is not ("hover" or "click"))
             OpenMode = "hover";
         if (ChatService is not ("gemini" or "deepseek"))
@@ -283,12 +331,35 @@ public sealed class IslandSettings
         if (ChatHeight != 0)
             ChatHeight = Math.Clamp(ChatHeight, 340, 780);
 
+        CharacterId = string.IsNullOrWhiteSpace(CharacterId) ? "eyes" : CharacterId.Trim();
+        WeatherPlace ??= "";
+        CaptureFolder ??= "";
+        UpdateFeed ??= "";
+
+        Language = (Language ?? "ru").Trim().ToLowerInvariant();
+        if (Language is not ("ru" or "en" or "auto"))
+            Language = "ru";
+
+        ActiveProfile = (ActiveProfile ?? Focus.FocusProfiles.DefaultId).Trim().ToLowerInvariant();
+        if (!Focus.FocusProfiles.IsKnown(ActiveProfile))
+            ActiveProfile = Focus.FocusProfiles.DefaultId;
+
         HomeTools ??= [.. DefaultTools];
-        QuickStrip ??= [.. DefaultStrip];
+        HomeTools = HomeTools
+            .Where(item => !string.IsNullOrWhiteSpace(item))
+            .Select(item => item.Trim())
+            .Take(8)
+            .ToList();
         if (HomeTools.Count == 0)
             HomeTools = [.. DefaultTools];
-        if (HomeTools.Count > 8)
-            HomeTools = HomeTools.Take(8).ToList();
+
+        QuickStrip ??= [.. DefaultStrip];
+        QuickStrip = QuickStrip
+            .Where(item => !string.IsNullOrWhiteSpace(item))
+            .Select(item => item.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(12)
+            .ToList();
 
         if (string.IsNullOrWhiteSpace(TranslateTo))
             TranslateTo = "ru";
@@ -303,10 +374,8 @@ public sealed class IslandSettings
 
         if (Theme is not ("dark" or "light" or "system"))
             Theme = "dark";
-        if (string.IsNullOrWhiteSpace(LightPillColor))
-            LightPillColor = "#FFFFFF";
-        if (string.IsNullOrWhiteSpace(LightPanelColor))
-            LightPanelColor = "#F2F2F7";
+        LightPillColor = ValidHex(LightPillColor, "#FFFFFF");
+        LightPanelColor = ValidHex(LightPanelColor, "#F2F2F7");
         if (double.IsNaN(SoundVolume) || double.IsInfinity(SoundVolume))
             SoundVolume = 0.35;
         SoundVolume = Math.Clamp(SoundVolume, 0, 1);
@@ -338,6 +407,98 @@ public sealed class IslandSettings
             PinnedApps = PinnedApps.Take(MaxPinnedApps).ToList();
 
         Hotkeys ??= DefaultHotkeys();
+        SanitizeHotkeys(Hotkeys);
+
+        BatteryLowLevel = Math.Clamp(BatteryLowLevel, 11, 50);
+        BatteryChargedLevel = Math.Clamp(BatteryChargedLevel, 60, 100);
+        EyeBreakMinutes = Math.Clamp(EyeBreakMinutes, 5, 120);
+        HomeCurrency = (HomeCurrency ?? "").Trim().ToUpperInvariant();
+        if (HomeCurrency.Length != 3 || !HomeCurrency.All(char.IsAsciiLetterUpper))
+            HomeCurrency = "RUB";
+    }
+
+    private static string ValidHex(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return fallback;
+
+        var trimmed = value.Trim();
+        if (trimmed[0] != '#' || (trimmed.Length != 7 && trimmed.Length != 9))
+            return fallback;
+
+        for (var i = 1; i < trimmed.Length; i++)
+        {
+            if (!char.IsAsciiHexDigit(trimmed[i]))
+                return fallback;
+        }
+
+        return trimmed;
+    }
+
+    /// <summary>Убирает одиночные клавиши без Ctrl/Alt/Win (кроме F1–F24 и медиа-клавиш), чтобы не ломать обычный ввод.</summary>
+    private static void SanitizeHotkeys(Dictionary<string, string> hotkeys)
+    {
+        List<string>? toRemove = null;
+        foreach (var (action, combo) in hotkeys)
+        {
+            if (string.IsNullOrWhiteSpace(action) || !IsSafeHotkey(combo))
+            {
+                toRemove ??= [];
+                toRemove.Add(action);
+            }
+        }
+
+        if (toRemove is null)
+            return;
+
+        foreach (var key in toRemove)
+            hotkeys.Remove(key);
+    }
+
+    private static bool IsSafeHotkey(string? combo)
+    {
+        if (string.IsNullOrWhiteSpace(combo))
+            return false;
+
+        var parts = combo.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+            return false;
+
+        var strongModifier = false;
+        for (var i = 0; i < parts.Length - 1; i++)
+        {
+            var mod = parts[i].ToLowerInvariant();
+            switch (mod)
+            {
+                case "ctrl" or "control" or "alt" or "win" or "windows":
+                    strongModifier = true;
+                    break;
+                case "shift":
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        var key = parts[^1];
+        if (strongModifier)
+            return key.Length > 0;
+
+        // Без Ctrl/Alt/Win разрешены только функциональные F1–F24 и мультимедийные клавиши.
+        if (key.Length is 2 or 3 && (key[0] is 'F' or 'f')
+            && int.TryParse(key.AsSpan(1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var fNumber)
+            && fNumber is >= 1 and <= 24)
+            return true;
+
+        return key.Equals("MediaPlayPause", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("MediaNextTrack", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("MediaPreviousTrack", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("MediaStop", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("VolumeUp", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("VolumeDown", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("VolumeMute", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("LaunchApplication1", StringComparison.OrdinalIgnoreCase)
+            || key.Equals("LaunchApplication2", StringComparison.OrdinalIgnoreCase);
     }
 
     public const int MaxPinnedApps = 6;

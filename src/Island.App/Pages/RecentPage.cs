@@ -14,6 +14,9 @@ internal sealed class RecentPage : PageBase
 {
     private static readonly Dictionary<string, ImageSource?> Thumbs = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Сбрасывает кэш миниатюр: при следующем показе они загрузятся заново.</summary>
+    internal static void ReleaseThumbs() => Thumbs.Clear();
+
     private static readonly (string Kind, string Title)[] Filters =
     [
         ("", "Все"),

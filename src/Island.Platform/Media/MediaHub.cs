@@ -39,6 +39,9 @@ public sealed class MediaHub : IActivitySource, IDisposable
     /// <summary>Искать обложку в сети, если плеер её не дал.</summary>
     public bool OnlineCovers { get; set; } = true;
 
+    /// <summary>Опрашивать устаревшие интерфейсы AIMP и Winamp (opt-in: современные плееры работают через SMTC).</summary>
+    public bool ClassicPlayersEnabled { get; set; }
+
     /// <summary>Снимок сменился: трек, пауза, перемотка или пришла обложка.</summary>
     public event Action? MediaChanged;
 
@@ -53,9 +56,15 @@ public sealed class MediaHub : IActivitySource, IDisposable
 
     public Task StartAsync() => Smtc.StartAsync();
 
-    /// <summary>Раз в секунду: опрос плееров, у которых нет событий.</summary>
+    /// <summary>Раз в секунду: опрос старых плееров без событий (только если включено и SMTC не играет).</summary>
     public void Poll()
     {
+        if (!ClassicPlayersEnabled)
+            return;
+
+        if (Smtc.Current is { HasTrack: true, IsPlaying: true })
+            return;
+
         Aimp.Poll();
         Winamp.Poll();
     }
@@ -68,7 +77,12 @@ public sealed class MediaHub : IActivitySource, IDisposable
 
     public Task SeekAsync(TimeSpan position) => _active?.SeekAsync(position) ?? Task.CompletedTask;
 
-    public void Dispose() => Smtc.Dispose();
+    public void Dispose()
+    {
+        foreach (var source in _sources)
+            source.Changed -= Select;
+        Smtc.Dispose();
+    }
 
     /// <summary>Сообщает подписчикам, что показываемый трек сменился не по вине плеера (демо-режим).</summary>
     public void RaiseChanged()

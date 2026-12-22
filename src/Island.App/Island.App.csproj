@@ -10,11 +10,22 @@
     <AssemblyName>Island</AssemblyName>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>2.1.0</Version>
+    <Version>2.2.0</Version>
     <Product>Island</Product>
     <AssemblyTitle>Island</AssemblyTitle>
     <Description>Dynamic Island для Windows</Description>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <!--
+    Сборщик мусора. Фоновый (Concurrent) GC включён, чтобы сборки Gen 2 не ставили на паузу
+    поток отрисовки WPF (Stop-The-World). Workstation GC (ServerGarbageCollector=false)
+    удерживает потребление памяти компактным для настольного оверлея.
+  -->
+  <PropertyGroup>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <SatelliteResourceLanguages>ru;en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <ItemGroup>

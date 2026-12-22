@@ -97,6 +97,9 @@ public sealed class AimpSource : IMediaSource
     /// <summary>Разбирает WM_COPYDATA. Возвращает истину, если это была обложка от AIMP.</summary>
     public bool HandleCopyData(IntPtr lParam)
     {
+        if (lParam == IntPtr.Zero)
+            return false;
+
         var data = Marshal.PtrToStructure<Win.CopyData>(lParam);
         if (data.Tag.ToInt64() != CopyDataAlbumArt)
             return false;
@@ -198,7 +201,10 @@ public sealed class AimpSource : IMediaSource
     private readonly record struct TrackInfo(string Title, string Artist, string Album, string FileName, int Duration);
 }
 
-/// <summary>Winamp и совместимые (WACUP): классический обмен сообщениями с окном «Winamp v1.x».</summary>
+/// <summary>
+/// Winamp и совместимые (WACUP): безопасный обмен оконными сообщениями с «Winamp v1.x»
+/// (только заголовок окна и тайминг, без чтения чужой памяти процесса).
+/// </summary>
 public sealed class WinampSource : IMediaSource
 {
     private const int WmUser = 0x0400;
@@ -206,16 +212,14 @@ public sealed class WinampSource : IMediaSource
     private const int IpcIsPlaying = 104;
     private const int IpcGetOutputTime = 105;
     private const int IpcJumpToTime = 106;
-    private const int IpcGetListPos = 125;
-    private const int IpcGetPlaylistFileW = 214;
     private const int ButtonPrevious = 40044;
     private const int ButtonPause = 40046;
     private const int ButtonPlay = 40045;
     private const int ButtonNext = 40048;
 
+    private static readonly string[] CaptionSuffixes = [" [Paused]", " [Stopped]", " [Пауза]", " [Остановлено]"];
+
     private IntPtr _window;
-    private string _pathKey = "";
-    private string? _path;
 
     public MediaSnapshot? Current { get; private set; }
 
@@ -241,11 +245,6 @@ public sealed class WinampSource : IMediaSource
 
         var position = Win.Send(_window, WmUser, 0, IpcGetOutputTime);
         var seconds = Win.Send(_window, WmUser, 1, IpcGetOutputTime);
-        if (caption != _pathKey)
-        {
-            _pathKey = caption;
-            _path = ReadCurrentFile();
-        }
 
         Set(new MediaSnapshot
         {
@@ -257,8 +256,7 @@ public sealed class WinampSource : IMediaSource
             Position = TimeSpan.FromMilliseconds(Math.Max(0, position)),
             PositionStamp = DateTime.UtcNow,
             IsPlaying = state == 1,
-            CanSeek = seconds > 0,
-            FilePath = _path
+            CanSeek = seconds > 0
         });
     }
 
@@ -306,7 +304,7 @@ public sealed class WinampSource : IMediaSource
     private static (string Artist, string Title) SplitCaption(string caption)
     {
         var text = caption;
-        foreach (var suffix in new[] { " [Paused]", " [Stopped]", " [Пауза]", " [Остановлено]" })
+        foreach (var suffix in CaptionSuffixes)
         {
             if (text.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                 text = text[..^suffix.Length];
@@ -326,44 +324,6 @@ public sealed class WinampSource : IMediaSource
 
         var dash = text.IndexOf(" - ", StringComparison.Ordinal);
         return dash > 0 ? (text[..dash].Trim(), text[(dash + 3)..].Trim()) : ("", text.Trim());
-    }
-
-    /// <summary>Путь к файлу Winamp отдаёт указателем в своей памяти — читаем её напрямую.</summary>
-    private string? ReadCurrentFile()
-    {
-        try
-        {
-            var index = Win.Send(_window, WmUser, 0, IpcGetListPos);
-            var pointer = Win.Send(_window, WmUser, index, IpcGetPlaylistFileW);
-            if (pointer == 0)
-                return null;
-
-            Win.GetWindowThreadProcessId(_window, out var processId);
-            var process = Win.OpenProcess(0x0010, false, processId);
-            if (process == IntPtr.Zero)
-                return null;
-
-            try
-            {
-                var buffer = new byte[1040];
-                if (!Win.ReadProcessMemory(process, new IntPtr(pointer), buffer, buffer.Length, out var read) || read.ToInt64() < 4)
-                    return null;
-
-                var text = Encoding.Unicode.GetString(buffer, 0, (int)read.ToInt64());
-                var end = text.IndexOf('\0');
-                var path = end >= 0 ? text[..end] : text;
-                return File.Exists(path) ? path : null;
-            }
-            finally
-            {
-                Win.CloseHandle(process);
-            }
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(ex);
-            return null;
-        }
     }
 }
 
@@ -401,16 +361,4 @@ internal static class Win
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
-
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    [DllImport("kernel32.dll")]
-    public static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);
-
-    [DllImport("kernel32.dll")]
-    public static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, int size, out IntPtr read);
-
-    [DllImport("kernel32.dll")]
-    public static extern bool CloseHandle(IntPtr handle);
 }

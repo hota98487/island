@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Island.App.Controls;
 using Island.App.Overlay;
 using Island.Core.Focus;
@@ -32,7 +33,22 @@ internal sealed class PomodoroPage : PageBase
     private readonly Button _stop;
     private readonly StackPanel _presets = new() { Orientation = Orientation.Horizontal };
 
-    public PomodoroPage(PanelView panel) : base(panel, "pomodoro", 236)
+    /// <summary>Что уже нарисовано: если не изменилось, дерево элементов не трогаем.</summary>
+    private RenderKey _drawn;
+
+    private readonly record struct RenderKey(
+        PomodoroPhase Phase,
+        bool Paused,
+        int Round,
+        int Rounds,
+        int Completed,
+        int CompletedToday,
+        int Work,
+        int ShortBreak,
+        int LongBreak,
+        int SettingsRounds);
+
+    public PomodoroPage(PanelView panel) : base(panel, "pomodoro", 224)
     {
         Root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) });
         Root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -42,6 +58,7 @@ internal sealed class PomodoroPage : PageBase
         face.Children.Add(_ring);
         var center = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         _time.FontFamily = Ui.DisplayFont;
+        _time.Tabular();
         _time.HorizontalAlignment = HorizontalAlignment.Center;
         _phase.HorizontalAlignment = HorizontalAlignment.Center;
         center.Children.Add(_time);
@@ -107,11 +124,35 @@ internal sealed class PomodoroPage : PageBase
         var idle = timer.Phase == PomodoroPhase.Idle;
         var rest = timer.Phase is PomodoroPhase.ShortBreak or PomodoroPhase.LongBreak;
 
+        // Каждую секунду меняются только отсчёт и дуга: это дешёвая часть.
         _time.Text = Pomodoro.Format(timer.Remaining(now));
         _phase.Text = idle ? "готов" : timer.IsPaused ? "пауза" : rest ? "отдых" : "фокус";
-        _ring.Progress = timer.Progress(now);
         _ring.Fill = rest ? Ui.Green : Ui.Danger;
-        _ring.InvalidateVisual();
+        _ring.AnimateProgress(timer.Progress(now));
+
+        // Точки раундов, чипы длительностей и кнопки пересобираются только когда изменилась
+        // фаза, пауза, счётчик раундов или настройки. Иначе раз в секунду создавались бы заново
+        // полтора десятка элементов вместе с их обработчиками.
+        var done = timer.Rounds <= 0 ? 0 : timer.Completed % timer.Rounds;
+        if (!idle && rest && done == 0 && timer.Completed > 0)
+            done = timer.Rounds;
+
+        var key = new RenderKey(
+            timer.Phase,
+            timer.IsPaused,
+            timer.Round,
+            timer.Rounds,
+            timer.Completed,
+            timer.CompletedToday,
+            settings.PomodoroWork,
+            settings.PomodoroShortBreak,
+            settings.PomodoroLongBreak,
+            settings.PomodoroRounds);
+
+        if (key == _drawn)
+            return;
+
+        _drawn = key;
 
         _title.Text = idle ? "Помодоро" : Pomodoro.Describe(timer.Phase);
         _round.Text = idle
@@ -121,9 +162,6 @@ internal sealed class PomodoroPage : PageBase
 
         _dots.Children.Clear();
         _dots.Visibility = idle ? Visibility.Collapsed : Visibility.Visible;
-        var done = timer.Rounds <= 0 ? 0 : timer.Completed % timer.Rounds;
-        if (!idle && rest && done == 0 && timer.Completed > 0)
-            done = timer.Rounds;
         for (var i = 0; i < timer.Rounds; i++)
         {
             var current = timer.Phase == PomodoroPhase.Work && i == done;
@@ -177,11 +215,41 @@ internal sealed class PomodoroPage : PageBase
 /// <summary>Кольцо прогресса: тонкая дорожка и дуга от верхней точки по часовой стрелке.</summary>
 internal sealed class ProgressRing : FrameworkElement
 {
-    public double Progress { get; set; }
+    public static readonly DependencyProperty ProgressProperty = DependencyProperty.Register(
+        nameof(Progress),
+        typeof(double),
+        typeof(ProgressRing),
+        new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
+
+    private StreamGeometry? _arc;
+    private double _arcAmount = double.NaN;
+    private double _arcRadius = double.NaN;
+    private Pen? _glowPen;
+    private Color _glowColor;
+
+    public double Progress
+    {
+        get => (double)GetValue(ProgressProperty);
+        set => SetValue(ProgressProperty, value);
+    }
 
     public Brush Fill { get; set; } = Ui.Accent;
 
     public double Thickness { get; set; } = 9;
+
+    /// <summary>Плавно доводит дугу до новой доли; при откате (новый отрезок) перескакивает сразу.</summary>
+    public void AnimateProgress(double value)
+    {
+        value = Math.Clamp(value, 0, 1);
+        if (value < Progress - 0.02 || Math.Abs(value - Progress) < 0.0004)
+        {
+            BeginAnimation(ProgressProperty, null);
+            Progress = value;
+            return;
+        }
+
+        BeginAnimation(ProgressProperty, new DoubleAnimation(value, TimeSpan.FromMilliseconds(650)) { EasingFunction = Ui.EaseOut });
+    }
 
     protected override void OnRender(DrawingContext context)
     {
@@ -191,6 +259,8 @@ internal sealed class ProgressRing : FrameworkElement
 
         var radius = (size - Thickness) / 2;
         var center = new Point(ActualWidth / 2, ActualHeight / 2);
+        // Лёгкий приподнятый циферблат внутри кольца даёт глубину даже на стартовом экране.
+        context.DrawEllipse(Ui.CardBack, null, center, radius - Thickness / 2 - 2, radius - Thickness / 2 - 2);
         context.DrawEllipse(null, new Pen(Ui.Chip, Thickness), center, radius, radius);
 
         var amount = Math.Clamp(Progress, 0, 1);
@@ -198,23 +268,51 @@ internal sealed class ProgressRing : FrameworkElement
             return;
 
         var pen = new Pen(Fill, Thickness) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        pen.Freeze();
+        if (Fill is SolidColorBrush solid)
+            GlowPen(solid.Color);
+
         if (amount >= 0.9995)
         {
+            if (_glowPen is not null)
+                context.DrawEllipse(null, _glowPen, center, radius, radius);
             context.DrawEllipse(null, pen, center, radius, radius);
             return;
         }
 
-        var angle = amount * 2 * Math.PI;
-        var start = new Point(center.X, center.Y - radius);
-        var end = new Point(center.X + radius * Math.Sin(angle), center.Y - radius * Math.Cos(angle));
-        var geometry = new StreamGeometry();
-        using (var stream = geometry.Open())
+        if (_arc is null || _arcAmount != amount || _arcRadius != radius)
         {
-            stream.BeginFigure(start, isFilled: false, isClosed: false);
-            stream.ArcTo(end, new Size(radius, radius), 0, amount > 0.5, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: false);
+            var angle = amount * 2 * Math.PI;
+            var start = new Point(center.X, center.Y - radius);
+            var end = new Point(center.X + radius * Math.Sin(angle), center.Y - radius * Math.Cos(angle));
+            var geometry = new StreamGeometry();
+            using (var stream = geometry.Open())
+            {
+                stream.BeginFigure(start, isFilled: false, isClosed: false);
+                stream.ArcTo(end, new Size(radius, radius), 0, amount > 0.5, SweepDirection.Clockwise, isStroked: true, isSmoothJoin: false);
+            }
+
+            geometry.Freeze();
+            _arc = geometry;
+            _arcAmount = amount;
+            _arcRadius = radius;
         }
 
-        geometry.Freeze();
-        context.DrawGeometry(null, pen, geometry);
+        if (_glowPen is not null)
+            context.DrawGeometry(null, _glowPen, _arc);
+        context.DrawGeometry(null, pen, _arc);
+    }
+
+    private void GlowPen(Color color)
+    {
+        if (_glowPen is not null && _glowColor == color)
+            return;
+
+        var brush = new SolidColorBrush(Color.FromArgb(0x30, color.R, color.G, color.B));
+        brush.Freeze();
+        var glow = new Pen(brush, Thickness + 7) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round };
+        glow.Freeze();
+        _glowPen = glow;
+        _glowColor = color;
     }
 }

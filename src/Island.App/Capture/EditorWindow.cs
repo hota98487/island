@@ -446,23 +446,30 @@ internal sealed class EditorWindow : Window
     private void CopyAndClose()
     {
         var result = Render();
-        _services.CopyImage(result);
-        Save(_path, announce: false, bitmap: result);
+        if (!Save(_path, announce: false, bitmap: result))
+            return;
+        if (!_services.CopyImage(result))
+        {
+            _services.Notify("Снимок сохранён. Буфер занят, попробуйте скопировать ещё раз.", Icons.Warning, "warn");
+            return;
+        }
         _services.Notify("Снимок с разметкой в буфере", Icons.Copy);
         Close();
     }
 
-    private void Save(string path, bool announce = true, BitmapSource? bitmap = null)
+    private bool Save(string path, bool announce = true, BitmapSource? bitmap = null)
     {
         try
         {
             File.WriteAllBytes(path, Ui.EncodePng(bitmap ?? Render()));
             if (announce)
                 _services.Notify(new ToastInfo("Снимок сохранён — нажмите, чтобы показать файл", Icons.Save, "ok", 4, () => IslandActions.Reveal(path)));
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _services.Notify("Не удалось сохранить: " + ex.Message, Icons.Warning, "error");
+            return false;
         }
     }
 
@@ -482,7 +489,7 @@ internal sealed class EditorWindow : Window
     {
         try
         {
-            var source = new FormatConvertedBitmap(_image, PixelFormats.Bgra32, null, 0);
+            var source = new FormatConvertedBitmap(Render(), PixelFormats.Bgra32, null, 0);
             var pixels = new byte[source.PixelWidth * source.PixelHeight * 4];
             source.CopyPixels(pixels, source.PixelWidth * 4, 0);
             var text = await OcrReader.ReadAsync(new CapturedImage(0, 0, source.PixelWidth, source.PixelHeight, pixels));

@@ -29,6 +29,8 @@ internal sealed class ShotsPage : PageBase
     private List<FileInfo> _files = [];
     private Point _dragStart;
     private int _generation;
+    private int _request;
+    private readonly SemaphoreSlim _decoders = new(3);
 
     public ShotsPage(PanelView panel) : base(panel, "shots", 340)
     {
@@ -52,20 +54,34 @@ internal sealed class ShotsPage : PageBase
 
     protected override void Shown() => _ = ReloadAsync();
 
+    protected override void Hidden()
+    {
+        _generation++;
+        _request++;
+        _tiles.Children.Clear();
+        _files.Clear();
+    }
+
     private async Task ReloadAsync()
     {
+        var request = ++_request;
         var folder = Services.CaptureFolder;
         try
         {
-            _files = await Task.Run(() => new DirectoryInfo(folder)
+            var files = await Task.Run(() => new DirectoryInfo(folder)
                 .EnumerateFiles()
                 .Where(file => Extensions.Contains(file.Extension.ToLowerInvariant()))
                 .OrderByDescending(file => file.LastWriteTime)
                 .Take(400)
                 .ToList());
+            if (!IsShown || request != _request)
+                return;
+            _files = files;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (!IsShown || request != _request)
+                return;
             _files = [];
         }
 
@@ -160,12 +176,22 @@ internal sealed class ShotsPage : PageBase
 
     private async Task LoadPreviewAsync(string path, Border preview, int generation)
     {
-        var image = await Task.Run(() => Ui.ImageFile(path, 300));
-        if (image is null || generation != _generation)
-            return;
-
-        preview.Child = null;
-        preview.Background = new ImageBrush(image) { Stretch = Stretch.UniformToFill };
+        await _decoders.WaitAsync();
+        try
+        {
+            if (generation != _generation)
+                return;
+            var pixels = (int)Math.Ceiling(preview.Width * VisualTreeHelper.GetDpi(View).DpiScaleX);
+            var image = await Task.Run(() => Ui.ImageFile(path, pixels));
+            if (image is null || generation != _generation)
+                return;
+            preview.Child = null;
+            preview.Background = new ImageBrush(image) { Stretch = Stretch.UniformToFill };
+        }
+        finally
+        {
+            _decoders.Release();
+        }
     }
 
     private void Open(FileInfo file, bool video)

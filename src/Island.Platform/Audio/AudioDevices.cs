@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
 
@@ -12,6 +14,9 @@ public sealed record AudioDevice(string Id, string Name, bool IsDefault);
 /// </summary>
 public static class AudioDevices
 {
+    private static readonly FieldInfo? CollectionComField =
+        typeof(MMDeviceCollection).GetField("mmDeviceCollection", BindingFlags.Instance | BindingFlags.NonPublic);
+
     /// <summary>Последняя ошибка чтения устройств — для самопроверки и подсказки в интерфейсе.</summary>
     public static string? LastError { get; private set; }
 
@@ -24,16 +29,7 @@ public static class AudioDevices
     public static IReadOnlyList<AudioDevice> Outputs()
     {
         lock (Gate)
-        {
-            var list = ReadOutputs();
-            if (list.Count == 0 && LastError?.StartsWith(nameof(InvalidCastException), StringComparison.Ordinal) == true)
-            {
-                Thread.Sleep(60);
-                list = ReadOutputs();
-            }
-
-            return list;
-        }
+            return ReadOutputs();
     }
 
     private static List<AudioDevice> ReadOutputs()
@@ -46,20 +42,33 @@ public static class AudioDevices
             string? current = null;
             try
             {
-                current = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia).ID;
+                using var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+                current = defaultDevice.ID;
             }
             catch (COMException)
             {
                 // Ни одного устройства вывода.
             }
 
-            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
-                list.Add(new AudioDevice(device.ID, device.FriendlyName, device.ID == current));
+            var endpoints = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            try
+            {
+                var count = endpoints.Count;
+                for (var i = 0; i < count; i++)
+                {
+                    using var device = endpoints[i];
+                    list.Add(new AudioDevice(device.ID, device.FriendlyName, device.ID == current));
+                }
+            }
+            finally
+            {
+                ReleaseCollection(endpoints);
+            }
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException)
         {
             LastError = ex.GetType().Name + ": " + ex.Message;
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
         }
 
         return list;
@@ -74,9 +83,10 @@ public static class AudioDevices
 
     private static bool SetDefaultCore(string deviceId)
     {
+        IPolicyConfig? config = null;
         try
         {
-            var config = (IPolicyConfig)new PolicyConfigClient();
+            config = (IPolicyConfig)new PolicyConfigClient();
             var ok = true;
             for (var role = 0; role < 3; role++)
                 ok &= config.SetDefaultEndpoint(deviceId, role) == 0;
@@ -84,8 +94,13 @@ public static class AudioDevices
         }
         catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException)
         {
-            System.Diagnostics.Debug.WriteLine(ex);
+            Debug.WriteLine(ex);
             return false;
+        }
+        finally
+        {
+            if (config is not null && Marshal.IsComObject(config))
+                Marshal.ReleaseComObject(config);
         }
     }
 
@@ -105,6 +120,13 @@ public static class AudioDevices
 
         var next = devices[(index + 1) % devices.Count];
         return SetDefault(next.Id) ? next : null;
+    }
+
+    private static void ReleaseCollection(MMDeviceCollection collection)
+    {
+        var com = CollectionComField?.GetValue(collection);
+        if (com is not null && Marshal.IsComObject(com))
+            Marshal.ReleaseComObject(com);
     }
 
     [ComImport]

@@ -18,6 +18,9 @@ internal sealed class MixerPage : PageBase
 
     private static readonly Dictionary<string, ImageSource?> IconCache = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Сбрасывает кэш значков: при следующем показе они загрузятся заново.</summary>
+    internal static void ReleaseIcons() => IconCache.Clear();
+
     private readonly Slider _master = new() { Style = Ui.Style("IslandSlider"), Minimum = 0, Maximum = 1 };
     private readonly TextBlock _masterPercent = Ui.Label("", 12.5, Ui.Muted);
     private readonly Button _masterMute;
@@ -25,11 +28,12 @@ internal sealed class MixerPage : PageBase
     private readonly StackPanel _list = new();
     private readonly Dictionary<string, AppRow> _rows = [];
     private readonly Dictionary<string, (IReadOnlyList<uint> Pids, float Volume)> _pending = [];
-    private string? _layout;
     private bool _flushing;
     private bool _updating;
     private bool _loading;
     private int _ticks;
+    private int _appsCount = 1;
+    private string? _loggedDevicesError;
 
     public MixerPage(PanelView panel) : base(panel, "mixer", 300)
     {
@@ -134,7 +138,17 @@ internal sealed class MixerPage : PageBase
         }
 
         if (outputs.Count == 0)
-            _outputs.Children.Add(Ui.Label("Устройств вывода нет" + (AudioDevices.LastError is { } error ? " · " + error : ""), 12, Ui.Faint));
+        {
+            if (AudioDevices.LastError is { } error && error != _loggedDevicesError)
+            {
+                _loggedDevicesError = error;
+                App.LogInfo("Аудиоустройства: " + error);
+            }
+
+            _outputs.Children.Add(Ui.Label("Не удалось получить устройства вывода — нажмите «Обновить»", 12, Ui.Faint));
+        }
+
+        RecalcHeight();
     }
 
     private async Task RefreshAsync()
@@ -162,10 +176,23 @@ internal sealed class MixerPage : PageBase
 
     private void Render(IReadOnlyList<AppAudio> apps)
     {
-        var layout = string.Join("\n", apps.Select(app => app.Key));
-        if (layout != _layout)
+        // Состав строк меняется редко, а список обновляется раз в пару секунд: сверяем ключи
+        // напрямую, без склейки строки на каждый опрос.
+        var sameLayout = apps.Count == _rows.Count;
+        if (sameLayout)
         {
-            _layout = layout;
+            foreach (var app in apps)
+            {
+                if (!_rows.ContainsKey(app.Key))
+                {
+                    sameLayout = false;
+                    break;
+                }
+            }
+        }
+
+        if (!sameLayout)
+        {
             _rows.Clear();
             _list.Children.Clear();
             foreach (var app in apps)
@@ -177,9 +204,10 @@ internal sealed class MixerPage : PageBase
 
             if (apps.Count == 0)
             {
-                _list.Children.Add(Empty(AppVolumes.LastError is { } error
-                    ? "Windows не отдала список программ со звуком: " + error
-                    : "Сейчас ни одна программа не выводит звук. Включите музыку или видео — программа появится здесь."));
+                var note = AppVolumes.LastError is not null
+                    ? "Список программ сейчас недоступен — нажмите «Обновить»"
+                    : "Сейчас ни одна программа не выводит звук. Включите музыку или видео — программа появится здесь.";
+                _list.Children.Add(EmptyState(Icons.Volume, AppVolumes.LastError is not null ? "Звук приложений недоступен" : "Тишина в микшере", note, boxHeight: 110));
             }
         }
 
@@ -189,8 +217,14 @@ internal sealed class MixerPage : PageBase
                 row.Update(app);
         }
 
-        // Высота страницы растёт вместе со списком, но не бесконечно.
-        SetHeight(Math.Clamp(150 + Math.Max(1, apps.Count) * RowHeight, 236, 470));
+        _appsCount = apps.Count;
+        RecalcHeight();
+    }
+
+    private void RecalcHeight()
+    {
+        var listHeight = _appsCount == 0 ? 110 + 6 : Math.Min(_appsCount, 9) * RowHeight + 4;
+        SetHeight(FitListHeight(3, listHeight + 4, 232, 470));
     }
 
     /// <summary>
@@ -308,10 +342,21 @@ internal sealed class MixerPage : PageBase
         public void Update(AppAudio app)
         {
             _app = app;
-            _name.Text = app.Name;
-            _name.ToolTip = app.ExePath ?? app.Name;
-            _name.Foreground = app.Playing ? Ui.Text : Ui.Muted;
-            _live.Visibility = app.Playing ? Visibility.Visible : Visibility.Collapsed;
+            // Список обновляется раз в пару секунд, а строки обычно не меняются: пишем только
+            // то, что действительно изменилось, чтобы не гонять компоновку впустую.
+            if (_name.Text != app.Name)
+                _name.Text = app.Name;
+            var tip = app.ExePath ?? app.Name;
+            if (_name.ToolTip as string != tip)
+                _name.ToolTip = tip;
+
+            var nameBrush = app.Playing ? Ui.Text : Ui.Muted;
+            if (!ReferenceEquals(_name.Foreground, nameBrush))
+                _name.Foreground = nameBrush;
+
+            var live = app.Playing ? Visibility.Visible : Visibility.Collapsed;
+            if (_live.Visibility != live)
+                _live.Visibility = live;
 
             // Только что двигали ползунок — не перебиваем его старым значением из Windows.
             var fresh = Environment.TickCount64 - _touched < 2500;
@@ -322,7 +367,9 @@ internal sealed class MixerPage : PageBase
                 _setting = false;
             }
 
-            _percent.Text = $"{_slider.Value:0%}";
+            var percent = $"{_slider.Value:0%}";
+            if (_percent.Text != percent)
+                _percent.Text = percent;
             if (!fresh)
                 _muted = app.Muted;
             ShowMute();
@@ -340,10 +387,14 @@ internal sealed class MixerPage : PageBase
 
         private void ShowMute()
         {
-            _mute.Content = _muted ? Icons.Mute : Icons.Volume;
-            _mute.Foreground = _muted ? Ui.Danger : Ui.Text;
-            _mute.ToolTip = _muted ? "Включить звук программы" : "Выключить звук программы";
-            _slider.Opacity = _muted ? 0.45 : 1;
+            var glyph = _muted ? Icons.Mute : Icons.Volume;
+            if (!ReferenceEquals(_mute.Content, glyph))
+            {
+                _mute.Content = glyph;
+                _mute.Foreground = _muted ? Ui.Danger : Ui.Text;
+                _mute.ToolTip = _muted ? "Включить звук программы" : "Выключить звук программы";
+                _slider.Opacity = _muted ? 0.45 : 1;
+            }
         }
     }
 }

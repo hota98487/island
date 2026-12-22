@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Text;
+using Island.Core.Settings;
 
 namespace Island.Platform.Agents;
 
 /// <summary>
-/// Статус Claude Code и Codex: живой процесс и текст из %AppData%\Island\agent-status.txt,
+/// Статус Claude Code и Codex: живой процесс и текст из <c>agent-status.txt</c> в папке данных,
 /// куда интеграция может дописывать последнюю строку.
 /// </summary>
 public sealed class AgentWatch
@@ -45,14 +47,35 @@ public sealed class AgentWatch
             lines.Add(ex.Message);
         }
 
-        var file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Island", "agent-status.txt");
-        if (File.Exists(file))
-        {
-            var text = File.ReadLines(file).LastOrDefault();
-            if (!string.IsNullOrWhiteSpace(text))
-                lines.Add(text);
-        }
+        var statusLine = ReadLastStatusLine();
+        if (!string.IsNullOrWhiteSpace(statusLine))
+            lines.Add(statusLine);
 
         return lines.Count == 0 ? "Claude Code и Codex не запущены." : string.Join(Environment.NewLine, lines.Distinct());
+    }
+
+    private static string? ReadLastStatusLine()
+    {
+        var file = Path.Combine(AppPaths.Data, "agent-status.txt");
+        if (!File.Exists(file))
+            return null;
+
+        try
+        {
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            string? last = null;
+            while (reader.ReadLine() is { } line)
+            {
+                if (!string.IsNullOrWhiteSpace(line))
+                    last = line.Trim();
+            }
+
+            return last;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 }

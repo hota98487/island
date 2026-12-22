@@ -9,6 +9,7 @@ using Island.App.Controls;
 using Island.App.Host;
 using Island.App.Overlay;
 using Island.Core.Commands;
+using Island.Core.Text;
 using Island.Platform.Capture;
 using Island.Platform.Shell;
 using Island.Platform.Storage;
@@ -43,6 +44,9 @@ internal sealed class CommandPalette : Window
     private IntPtr _previous;
     private readonly List<string> _history;
     private int _historyIndex = -1;
+    private string _ratesTriedFor = "";
+    private IReadOnlyList<OpenWindow>? _windows;
+    private long _windowsAt;
 
     private const string HistoryKey = "palette.history";
     private const int HistoryLimit = 25;
@@ -109,11 +113,43 @@ internal sealed class CommandPalette : Window
         };
         Content = _card;
         ShowActivated = !App.Offscreen;
+        IsVisibleChanged += (_, _) =>
+        {
+            if (!IsVisible)
+                Release();
+        };
         Deactivated += (_, _) =>
         {
             if (!App.Offscreen)
                 Hide();
         };
+    }
+
+    /// <summary>Сбрасывает кэш значков приложений и файлов.</summary>
+    internal static void ReleaseIcons() => IconCache.Clear();
+
+    /// <summary>Закрытая строка не держит ни результатов, ни их значков, ни списка окон.</summary>
+    private void Release()
+    {
+        _fileSearch++;
+        _results.Clear();
+        _list.Children.Clear();
+        _foundFiles = [];
+        _foundFor = "";
+        _windows = null;
+    }
+
+    /// <summary>Открытые окна. Список снимается раз в две секунды, а не на каждую набранную букву.</summary>
+    private IReadOnlyList<OpenWindow> Windows()
+    {
+        var now = Environment.TickCount64;
+        if (_windows is null || now - _windowsAt > 2000)
+        {
+            _windows = OpenWindows.List();
+            _windowsAt = now;
+        }
+
+        return _windows;
     }
 
     public void Open(string? text)
@@ -237,7 +273,25 @@ internal sealed class CommandPalette : Window
                 _footer.Text = "Примеры: напомни в 18:30 позвонить · напомни завтра в 9 зарядка";
                 break;
 
+            case ParsedKind.Convert when parsed.Conversion is { } conversion:
+                AddConversion(text, conversion, parsed.Text);
+                _footer.Text = "Примеры: 5 км в мили · 72 f в c · 2 гб в мб · 100 usd в rub · 50 евро";
+                break;
+
+            case ParsedKind.Generate:
+                AddGenerated(parsed);
+                // «пароль» может быть и поиском по заметкам и буферу — остальное показываем ниже.
+                AddMatches(text);
+                _footer.Text = "Примеры: пароль · пароль 24 · uuid   ·   в историю буфера пароль не попадает";
+                break;
+
+            case ParsedKind.Awake:
+                AddAwake(parsed.Delay);
+                _footer.Text = "Примеры: не спать · не спать 2 часа · awake 45 мин";
+                break;
+
             default:
+                AddAnswers(text);
                 AddMatches(text);
                 _footer.Text = !_services.Apps.IsLoaded
                     ? "Список приложений ещё загружается…"
@@ -269,7 +323,224 @@ internal sealed class CommandPalette : Window
         }
 
         _results.Add(new Result("Буфер обмена", "История скопированного", Icons.Clipboard, () => _island.OpenPinned("clipboard")));
-        _results.Add(new Result("Настройки", "Внешний вид, чат, запись, лицензия", Icons.Settings, _actions.OpenSettings));
+        _results.Add(new Result("Настройки", "Внешний вид, чат, запись, обновления", Icons.Settings, _actions.OpenSettings));
+    }
+
+    // ── Пересчёт, генератор, «Не спать» ──────────────────────────────────────
+
+    private void AddConversion(string text, ConversionRequest conversion, string ready)
+    {
+        if (!conversion.IsCurrency)
+        {
+            AddAnswer($"{conversion.Source} = {ready}", "Enter — скопировать результат", Icons.Swap, UnitConverter.Format(conversion.Result, grouped: false));
+            return;
+        }
+
+        var rates = _services.Currency;
+        if (rates.TryConvert(conversion.Amount, conversion.From.Label, conversion.To.Label, out var value))
+        {
+            var updated = rates.Updated is { } time ? time.ToLocalTime().ToString("d MMMM, HH:mm", CultureInfo.GetCultureInfo("ru-RU")) : "";
+            AddAnswer($"{conversion.Source} = {conversion.Target(value)}", $"Курс на {updated} · Enter — скопировать", Icons.Swap, UnitConverter.Format(value, grouped: false));
+            if (!rates.IsFresh && _ratesTriedFor != text)
+                _ = LoadRatesAsync(text);
+            return;
+        }
+
+        // Курсов ещё нет или такой валюты в таблице нет: один раз идём в сеть, потом говорим как есть.
+        if (_ratesTriedFor == text)
+        {
+            var missing = rates.Updated is null ? "Курсы не загрузились — проверьте сеть" : $"Нет курса для пары {conversion.From.Label} → {conversion.To.Label}";
+            _results.Add(new Result(missing, "Enter — попробовать ещё раз", Icons.Warning, () =>
+            {
+                _ratesTriedFor = "";
+                Refresh();
+            }, KeepOpen: true));
+            return;
+        }
+
+        _results.Add(new Result($"{conversion.Source} → {conversion.To.Label}", "Загружаю курс…", Icons.Swap, () => { }, KeepOpen: true));
+        _ = LoadRatesAsync(text);
+    }
+
+    private async Task LoadRatesAsync(string text)
+    {
+        _ratesTriedFor = text;
+        try
+        {
+            await _services.Currency.EnsureAsync();
+        }
+        catch (Exception ex)
+        {
+            App.Log(ex);
+        }
+
+        if (IsVisible && _input.Text.Trim() == text)
+            Refresh();
+    }
+
+    private void AddAnswer(string title, string subtitle, string glyph, string copy, string? swatch = null)
+    {
+        _results.Add(new Result(title, subtitle, glyph, () =>
+        {
+            _services.CopyText(copy);
+            _services.Notify($"Скопировано: {copy}", glyph);
+        }, Swatch: swatch));
+    }
+
+    // ── Мгновенные ответы ────────────────────────────────────────────────────
+
+    /// <summary>Строки, которые идут выше приложений: на такой запрос ждут именно ответа.</summary>
+    private void AddAnswers(string text)
+    {
+        foreach (var answer in QuickAnswers.Find(text, DateTime.Now))
+        {
+            var glyph = answer.Icon switch
+            {
+                "calendar" => Icons.Calendar,
+                "clock" => Icons.Clock,
+                "color" => Icons.Color,
+                "number" => Icons.Calculator,
+                _ => Icons.Sparkle
+            };
+            AddAnswer(answer.Title, answer.Subtitle.Length > 0 ? answer.Subtitle : "Enter — скопировать", glyph, answer.Copy, answer.Color);
+        }
+
+        AddTextTools(text, exact: true);
+
+        if (text.ToLowerInvariant() is "ip" or "айпи" or "мой ip" or "my ip" or "ip адрес" or "ip-адрес")
+        {
+            foreach (var (address, adapter) in LocalMachine.Addresses())
+                AddAnswer(address, $"Адрес в локальной сети · {adapter}", Icons.Globe, address);
+        }
+
+        foreach (var head in new[] { "заметка ", "запиши ", "note " })
+        {
+            if (!text.StartsWith(head, StringComparison.CurrentCultureIgnoreCase) || text.Length < head.Length + 2)
+                continue;
+
+            var body = text[head.Length..].Trim();
+            body = char.ToUpper(body[0], CultureInfo.CurrentCulture) + body[1..];
+            _results.Add(new Result($"Сохранить заметку: «{Short(body)}»", "Появится в разделе «Заметки»", Icons.Note, () =>
+            {
+                _services.Notes.Save(null, body.Length > 40 ? body[..40] : body, body);
+                _services.Notify(new ToastInfo("Заметка сохранена", Icons.Note, "ok", 2.4, () => _island.OpenPinned("notes")));
+            }));
+            break;
+        }
+
+        foreach (var head in new[] { "завершить ", "убить ", "kill " })
+        {
+            if (!text.StartsWith(head, StringComparison.CurrentCultureIgnoreCase))
+                continue;
+
+            var name = text[head.Length..].Trim();
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                name = name[..^4];
+            if (name.Length < 2)
+                break;
+
+            foreach (var app in ProcessControl.Find(name))
+            {
+                var detail = $"{QuickAnswers.Plural(app.Count, "процесс", "процесса", "процессов")} · {app.Bytes / 1048576.0:0} МБ · несохранённое в программе пропадёт";
+                _results.Add(new Result($"Завершить {app.Name}", detail, Icons.Close, () =>
+                {
+                    var killed = ProcessControl.Kill(app.Name);
+                    _services.Notify(killed > 0 ? $"{app.Name} завершена" : $"Не удалось завершить {app.Name}", Icons.Close, killed > 0 ? "ok" : "warn");
+                }));
+            }
+
+            break;
+        }
+    }
+
+    /// <param name="exact">Истина — команда набрана целиком или с текстом; ложь — только её начало.</param>
+    private void AddTextTools(string text, bool exact)
+    {
+        string? clipboard = null;
+        var asked = false;
+        foreach (var (tool, argument) in TextTools.Match(text))
+        {
+            var whole = argument is not null || tool.Keys.Any(key => key.Equals(text, StringComparison.OrdinalIgnoreCase));
+            if (whole != exact)
+                continue;
+
+            if (argument is null && !asked)
+            {
+                clipboard = IslandServices.ClipboardText();
+                asked = true;
+            }
+
+            var source = argument ?? clipboard;
+            var origin = argument is null ? "текст из буфера" : "текст из строки";
+            if (string.IsNullOrEmpty(source))
+            {
+                _results.Add(new Result(tool.Title, $"В буфере нет текста — скопируйте его или допишите после команды: «{tool.Keys[^1]} текст»", Icons.PlainText, () => { }, KeepOpen: true));
+                continue;
+            }
+
+            var output = source.Length > 1_000_000 ? null : TextTools.Apply(tool.Id, source);
+            if (output is null)
+            {
+                _results.Add(new Result(tool.Title, $"К этому тексту не подходит ({origin})", Icons.PlainText, () => { }, KeepOpen: true));
+                continue;
+            }
+
+            var preview = output.ReplaceLineEndings(" ");
+            _results.Add(new Result(preview.Length > 64 ? preview[..64] + "…" : preview, $"{tool.Title} · {origin} · Enter — скопировать", Icons.PlainText, () =>
+            {
+                _services.CopyText(output);
+                _services.Notify("Скопировано", Icons.Copy);
+            }));
+        }
+    }
+
+    private void AddGenerated(ParsedCommand parsed)
+    {
+        if (parsed.Text == "uuid")
+        {
+            var uuid = Generators.Uuid();
+            AddAnswer(uuid, "Новый UUID · Enter — скопировать", Icons.Key, uuid);
+            return;
+        }
+
+        var password = Generators.Password((int)parsed.Number);
+        _results.Add(new Result(password, $"Пароль, {password.Length} знаков · Enter — скопировать мимо истории буфера", Icons.Key, () =>
+        {
+            _services.CopyText(password, remember: false);
+            _services.Notify("Пароль скопирован — в историю буфера он не попал", Icons.Key);
+        }));
+    }
+
+    private void AddAwake(TimeSpan delay)
+    {
+        var awake = _services.Awake;
+        if (delay > TimeSpan.Zero)
+            _results.Add(new Result($"Не спать {IslandActions.Human(delay)}", "Компьютер не уснёт, потом режим выключится сам", Icons.Coffee, () => _actions.StartAwake(delay)));
+        else if (!awake.IsOn)
+            _results.Add(new Result("Не спать", "Компьютер не уснёт, пока не выключите режим · можно со сроком: «не спать 2 часа»", Icons.Coffee, () => _actions.StartAwake(null)));
+
+        if (awake.IsOn)
+            _results.Add(new Result("Выключить режим «Не спать»", _actions.AwakeStatus() ?? "", Icons.Coffee, _actions.ToggleAwake));
+    }
+
+    private void AddPowerCommands(string text)
+    {
+        // Короткий запрос совпал бы с чем угодно, а выключать компьютер по двум буквам не стоит.
+        if (text.Length < 3)
+            return;
+
+        bool Has(params string[] names) => names.Any(name => Matches(name, text));
+
+        if (Has("Спящий режим", "Сон", "Усыпить компьютер", "sleep"))
+            _results.Add(new Result("Спящий режим", "Усыпить компьютер", Icons.Moon, _actions.SleepComputer));
+        if (Has("Выключить компьютер", "Завершение работы", "shutdown", "power off"))
+            _results.Add(new Result("Выключить компьютер", $"Через {Platform.Power.SystemPower.ShutdownDelay} секунд — уведомление в острове отменяет", Icons.Power, () => _actions.ShutdownComputer(restart: false)));
+        if (Has("Перезагрузить компьютер", "Перезагрузка", "restart", "reboot"))
+            _results.Add(new Result("Перезагрузить компьютер", $"Через {Platform.Power.SystemPower.ShutdownDelay} секунд — уведомление в острове отменяет", Icons.Refresh, () => _actions.ShutdownComputer(restart: true)));
+        if (Has("Отменить выключение", "shutdown cancel", "abort"))
+            _results.Add(new Result("Отменить выключение", "Если выключение или перезагрузка уже назначены", Icons.Undo, _actions.CancelShutdown));
+        if (Has("Очистить корзину", "Корзина", "recycle bin", "trash"))
+            _results.Add(new Result("Очистить корзину", IslandActions.RecycleBinSummary(), Icons.Delete, _actions.EmptyRecycleBin));
     }
 
     private void AddMatches(string text)
@@ -277,8 +548,21 @@ internal sealed class CommandPalette : Window
         foreach (var app in _services.Apps.Search(text, 6))
             _results.Add(new Result(app.Name, _actions.IsAppPinned(app.ShellId) ? "Приложение · в полоске панели" : "Приложение", Icons.App, () => AppCatalog.Launch(app), app.ParsingName, App: app));
 
+        // Открытые окна: Enter переключает на окно, а не запускает программу заново.
+        if (text.Length >= 2)
+        {
+            foreach (var window in OpenWindows.Search(Windows(), text, 3))
+                _results.Add(new Result(window.Title.Length > 60 ? window.Title[..60] + "…" : window.Title, $"Открытое окно · {window.Process}", Icons.App, () => OpenWindows.Activate(window.Handle)));
+        }
+
         foreach (var tool in IslandActions.Catalog.Where(tool => Matches(tool.Title, text)))
             _results.Add(new Result(tool.Title, tool.Hint, tool.Glyph, () => _actions.Run(tool.Id)));
+
+        if (Matches("Сбросить секундомер", text) && text.Length >= 3 && _services.Stopwatch.IsActive)
+            _results.Add(new Result("Сбросить секундомер", Core.Focus.LapTimer.Format(_services.Stopwatch.Elapsed(DateTime.Now)), Icons.Undo, _actions.ResetStopwatch));
+
+        if (WebShortcuts.Find(text) is { } link)
+            _results.Add(new Result(link.Title, link.Subtitle, Icons.Globe, () => IslandActions.OpenExternal(link.Url)));
 
         (string Title, string Page, string Glyph)[] pages =
         [
@@ -296,6 +580,7 @@ internal sealed class CommandPalette : Window
             _results.Add(new Result("Настройки", "Параметры острова", Icons.Settings, _actions.OpenSettings));
         if (Matches("Заблокировать компьютер", text) || Matches("lock", text))
             _results.Add(new Result("Заблокировать компьютер", "Windows", Icons.Lock, () => IslandActions.OpenExternal("rundll32.exe"), Arguments: "user32.dll,LockWorkStation"));
+        AddPowerCommands(text);
 
         // Файлы ищутся в фоне (индекс поиска Windows) и подставляются сюда, когда найдутся.
         _fileSlot = _results.Count;
@@ -327,6 +612,8 @@ internal sealed class CommandPalette : Window
                 _services.Notify("Скопировано", Icons.Copy);
             }));
         }
+
+        AddTextTools(text, exact: false);
 
         if (text.Length >= 3)
         {
@@ -380,6 +667,15 @@ internal sealed class CommandPalette : Window
             var result = _results[i];
 
             var icon = new Border { Width = 30, Height = 30, CornerRadius = new CornerRadius(9), Background = Ui.Chip, Child = Ui.Icon(result.Glyph, 14, Ui.Muted) };
+            if (result.Swatch is { } swatch && ColorConverter.ConvertFromString(swatch) is Color color)
+            {
+                // Образец цвета вместо значка.
+                icon.Background = new SolidColorBrush(color);
+                icon.BorderBrush = Ui.SurfaceStroke;
+                icon.BorderThickness = new Thickness(1);
+                icon.Child = null;
+            }
+
             if (result.ParsingName is { } name)
                 _ = LoadIconAsync(name, icon);
 
@@ -464,7 +760,8 @@ internal sealed class CommandPalette : Window
     /// <param name="Arguments">Аргументы rundll32 для системных действий.</param>
     /// <param name="App">Приложение — его можно закрепить в полоске панели (Ctrl+P).</param>
     /// <param name="KeepOpen">Действие не закрывает строку (подставить прошлый запрос).</param>
-    private sealed record Result(string Title, string Subtitle, string Glyph, Action Run, string? ParsingName = null, string? Arguments = null, AppEntry? App = null, bool KeepOpen = false);
+    /// <param name="Swatch">Цвет «#RRGGBB»: вместо значка рисуется образец.</param>
+    private sealed record Result(string Title, string Subtitle, string Glyph, Action Run, string? ParsingName = null, string? Arguments = null, AppEntry? App = null, bool KeepOpen = false, string? Swatch = null);
 
     // ── История запросов ─────────────────────────────────────────────────────
 

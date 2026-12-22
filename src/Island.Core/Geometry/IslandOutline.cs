@@ -34,6 +34,34 @@ public static class IslandOutline
     /// <summary>Максимальное вытягивание кромки к курсору.</summary>
     public const double MaxPull = 26;
 
+    // Таблица четверти окружности на 12 шагов: все 4 угла симметричны, тригонометрия считается один раз при старте.
+    private static readonly double[] CornerSin = BuildTrig(Math.Sin);
+    private static readonly double[] CornerCos = BuildTrig(Math.Cos);
+
+    // Потоково-локальный кэш базового контура без волны и тяги: пока размеры и скругление не меняются,
+    // верх, боковые стенки и все 4 угла берутся готовыми — пересчитывается только нижняя жидкая кромка.
+    [ThreadStatic]
+    private static OutlineCache? _cache;
+
+    private static double[] BuildTrig(Func<double, double> fn)
+    {
+        var table = new double[CornerSteps];
+        for (var i = 0; i < CornerSteps; i++)
+            table[i] = fn(Math.PI / 2 * i / CornerSteps);
+        return table;
+    }
+
+    private sealed class OutlineCache
+    {
+        public double Width;
+        public double Height;
+        public double Radius;
+        public double Smoothing;
+        public double Extent;
+        public bool Valid;
+        public readonly Vec2[] BasePoints = new Vec2[PointCount];
+    }
+
     /// <summary>
     /// Пишет контур по часовой стрелке, начиная с левого конца верхней кромки.
     /// </summary>
@@ -60,45 +88,72 @@ public static class IslandOutline
         var halfH = height / 2;
         smoothing = Math.Clamp(smoothing, 0, 1);
 
-        // Мягкий угол занимает чуть больше места, чем дуга того же радиуса.
-        var extent = Math.Min(Math.Clamp(radius, 0, Math.Min(halfW, halfH)) * (1 + 0.26 * smoothing), Math.Min(halfW, halfH));
-        var power = 2 / (2 + 0.75 * smoothing);
-        var index = 0;
-
-        for (var i = 0; i < TopSteps; i++)
-            points[index++] = new Vec2(-halfW + extent + (width - 2 * extent) * i / TopSteps, -halfH);
-
-        for (var i = 0; i < CornerSteps; i++)
+        var cache = _cache ??= new OutlineCache();
+        double extent;
+        if (cache.Valid
+            && cache.Width == width
+            && cache.Height == height
+            && cache.Radius == radius
+            && cache.Smoothing == smoothing)
         {
-            var (s, c) = Corner(i, power);
-            points[index++] = new Vec2(halfW - extent + extent * s, -halfH + extent - extent * c);
+            extent = cache.Extent;
+            cache.BasePoints.AsSpan().CopyTo(points);
         }
-
-        for (var i = 0; i < SideSteps; i++)
-            points[index++] = new Vec2(halfW, -halfH + extent + (height - 2 * extent) * i / SideSteps);
-
-        for (var i = 0; i < CornerSteps; i++)
+        else
         {
-            var (s, c) = Corner(i, power);
-            points[index++] = new Vec2(halfW - extent + extent * c, halfH - extent + extent * s);
-        }
+            // Мягкий угол занимает чуть больше места, чем дуга того же радиуса.
+            extent = Math.Min(Math.Clamp(radius, 0, Math.Min(halfW, halfH)) * (1 + 0.26 * smoothing), Math.Min(halfW, halfH));
+            var power = 2 / (2 + 0.75 * smoothing);
+            Span<double> sinTable = stackalloc double[CornerSteps];
+            Span<double> cosTable = stackalloc double[CornerSteps];
+            if (power >= 0.999)
+            {
+                CornerSin.AsSpan().CopyTo(sinTable);
+                CornerCos.AsSpan().CopyTo(cosTable);
+            }
+            else
+            {
+                for (var i = 0; i < CornerSteps; i++)
+                {
+                    sinTable[i] = Math.Pow(CornerSin[i], power);
+                    cosTable[i] = Math.Pow(CornerCos[i], power);
+                }
+            }
 
-        for (var i = 0; i < BottomSteps; i++)
-            points[index++] = new Vec2(halfW - extent - (width - 2 * extent) * i / BottomSteps, halfH);
+            var target = cache.BasePoints;
+            var index = 0;
 
-        for (var i = 0; i < CornerSteps; i++)
-        {
-            var (s, c) = Corner(i, power);
-            points[index++] = new Vec2(-halfW + extent - extent * s, halfH - extent + extent * c);
-        }
+            for (var i = 0; i < TopSteps; i++)
+                target[index++] = new Vec2(-halfW + extent + (width - 2 * extent) * i / TopSteps, -halfH);
 
-        for (var i = 0; i < SideSteps; i++)
-            points[index++] = new Vec2(-halfW, halfH - extent - (height - 2 * extent) * i / SideSteps);
+            for (var i = 0; i < CornerSteps; i++)
+                target[index++] = new Vec2(halfW - extent + extent * sinTable[i], -halfH + extent - extent * cosTable[i]);
 
-        for (var i = 0; i < CornerSteps; i++)
-        {
-            var (s, c) = Corner(i, power);
-            points[index++] = new Vec2(-halfW + extent - extent * c, -halfH + extent - extent * s);
+            for (var i = 0; i < SideSteps; i++)
+                target[index++] = new Vec2(halfW, -halfH + extent + (height - 2 * extent) * i / SideSteps);
+
+            for (var i = 0; i < CornerSteps; i++)
+                target[index++] = new Vec2(halfW - extent + extent * cosTable[i], halfH - extent + extent * sinTable[i]);
+
+            for (var i = 0; i < BottomSteps; i++)
+                target[index++] = new Vec2(halfW - extent - (width - 2 * extent) * i / BottomSteps, halfH);
+
+            for (var i = 0; i < CornerSteps; i++)
+                target[index++] = new Vec2(-halfW + extent - extent * sinTable[i], halfH - extent + extent * cosTable[i]);
+
+            for (var i = 0; i < SideSteps; i++)
+                target[index++] = new Vec2(-halfW, halfH - extent - (height - 2 * extent) * i / SideSteps);
+
+            for (var i = 0; i < CornerSteps; i++)
+                target[index++] = new Vec2(-halfW + extent - extent * cosTable[i], -halfH + extent - extent * sinTable[i]);
+
+            cache.Width = width;
+            cache.Height = height;
+            cache.Radius = radius;
+            cache.Smoothing = smoothing;
+            cache.Extent = extent;
+            cache.Valid = true;
+            target.AsSpan().CopyTo(points);
         }
 
         if (!wave.IsEmpty)
@@ -136,24 +191,19 @@ public static class IslandOutline
         return outside + inside - r;
     }
 
-    private static (double Sin, double Cos) Corner(int step, double power)
-    {
-        var theta = Math.PI / 2 * step / CornerSteps;
-        var s = Math.Sin(theta);
-        var c = Math.Cos(theta);
-        // power == 1 даёт окружность, меньше единицы — суперэллипс.
-        return power >= 0.999 ? (s, c) : (Math.Pow(s, power), Math.Pow(c, power));
-    }
-
     private static void ApplyWave(Span<Vec2> points, ReadOnlySpan<double> wave, double width, double halfW, double halfH, double extent)
     {
+        if (extent <= 0)
+            return;
+
         // У боковых стенок волна гаснет, иначе углы «дышали» бы вместе с ней.
+        // Верхние и боковые точки лежат не ниже floor, поэтому обходим только нижнюю дугу.
         var fade = Math.Clamp(1.3 * extent / width, 0.05, 0.5);
         var floor = halfH - extent;
-        for (var i = 0; i < PointCount; i++)
+        for (var i = BottomRightStart; i < LeftSideStart; i++)
         {
             var point = points[i];
-            if (point.Y <= floor + 0.0001 || extent <= 0)
+            if (point.Y <= floor + 0.0001)
                 continue;
 
             var depth = Math.Clamp((point.Y - floor) / extent, 0, 1);
